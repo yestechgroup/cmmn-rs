@@ -24,6 +24,14 @@ dsntk-feel-parser = "0.3"
 dsntk-feel-evaluator = "0.3"
 rusqlite = { version = "0.40", features = ["bundled"] }
 
+# restingstate statechart kernel (path deps outside this workspace). The plan
+# item lifecycle machines are built from xstate-ir and interpreted by
+# xstate-core (DESIGN.md decision #6). Default features of xstate-core are
+# disabled: its `async` feature pulls tokio, and the interpreter path used
+# here is synchronous.
+xstate-core = { path = "../restingstate/crates/xstate-core", version = "0.2.1", default-features = false }
+xstate-ir = { path = "../restingstate/crates/xstate-ir", version = "0.2.1" }
+
 cmmn-core = { path = "crates/cmmn-core" }
 cmmn-json = { path = "crates/cmmn-json" }
 cmmn-engine = { path = "crates/cmmn-engine" }

@@ -1,18 +1,25 @@
 //! A runtime instance of a plan item, with its guarded state machine.
 
 use chrono::{DateTime, Utc};
+use xstate_core::{Interpreter, MockClock, StateValue};
 
 use crate::definition::PlanItemTransition;
 use crate::ids::{PlanItemDefinitionId, PlanItemInstanceId};
 use crate::runtime::TransitionError;
 use crate::runtime::state::{PlanItemEvent, PlanItemKindClass, PlanItemState};
+use crate::state_machine::{cmmn_state_to_value, event_payload, machine_for, value_to_cmmn_state};
 
 /// A runtime instance of one plan item (task, stage, milestone, or event
 /// listener).
 ///
 /// The state is private: all mutation goes through
 /// [`PlanItemInstance::transition`], which validates against the CMMN 1.1
-/// transition tables (Stage/Task Table 8.8, EventListener/Milestone Table 8.11).
+/// transition tables (Stage/Task Table 8.8, EventListener/Milestone Table
+/// 8.11). The transition decisions are made by the restingstate
+/// [`Interpreter`] over the lifecycle machines in `crate::state_machine`; the
+/// machine's [`StateValue`] is the authoritative runtime representation, and
+/// [`PlanItemState`] is its typed projection (the two serialize identically —
+/// both as `"Available"`, `"Active"`, ...).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanItemInstance {
     /// Unique identifier of this instance within its case.
@@ -21,7 +28,15 @@ pub struct PlanItemInstance {
     pub definition_id: PlanItemDefinitionId,
     /// The enclosing stage instance; `None` for the root case plan instance.
     pub parent: Option<PlanItemInstanceId>,
-    state: PlanItemState,
+    /// The current machine state — always an atomic value naming one of the
+    /// eight [`PlanItemState`]s (plan item machines are flat; Compound and
+    /// Parallel values would indicate corrupted persistence). Kept as the
+    /// field name `state` with the identical serde shape of the old enum.
+    /// Deserialization rejects any value the lifecycles never produce, so a
+    /// corrupted persisted snapshot fails to load rather than projecting to a
+    /// wrong state.
+    #[serde(deserialize_with = "crate::state_machine::deserialize_plan_item_state")]
+    state: StateValue,
     kind_class: PlanItemKindClass,
     /// State held before the most recent suspension (Table 8.9 note 2:
     /// `parentResume` returns the child to it).
@@ -52,7 +67,7 @@ impl PlanItemInstance {
             id,
             definition_id,
             parent,
-            state: PlanItemState::Available,
+            state: cmmn_state_to_value(PlanItemState::Available),
             kind_class,
             pre_suspend: None,
             created_at: at,
@@ -72,14 +87,20 @@ impl PlanItemInstance {
         at: DateTime<Utc>,
     ) -> Self {
         let mut instance = Self::new(id, definition_id, None, kind_class, at);
-        instance.state = PlanItemState::Active;
+        instance.state = cmmn_state_to_value(PlanItemState::Active);
         instance.started_at = Some(at);
         instance
     }
 
-    /// The current state.
+    /// The current state — the typed projection of the machine value.
+    ///
+    /// The projection is total for every state the lifecycles produce.
+    /// Persisted snapshots are validated at deserialize time (unknown atomic
+    /// names and `Compound`/`Parallel` values are rejected), so a live
+    /// instance always holds one of the eight states; the `Available` fallback
+    /// below is defense-in-depth only and unreachable in practice.
     pub fn state(&self) -> PlanItemState {
-        self.state
+        value_to_cmmn_state(&self.state).unwrap_or(PlanItemState::Available)
     }
 
     /// The lifecycle class selecting this instance's transition table.
@@ -89,12 +110,12 @@ impl PlanItemInstance {
 
     /// Whether the instance is in a terminal state (`Completed`, `Terminated`).
     pub fn is_terminal(&self) -> bool {
-        self.state.is_terminal()
+        self.state().is_terminal()
     }
 
     /// Applies a guarded transition.
     ///
-    /// Validates `event` against the spec table for the instance's lifecycle
+    /// Validates `event` against the spec machine for the instance's lifecycle
     /// class and current state; on success mutates state and timestamps and
     /// returns the observable standard events (Table 5.31) for sentry
     /// matching. Terminal and semi-terminal states reject everything except
@@ -109,15 +130,14 @@ impl PlanItemInstance {
         event: PlanItemEvent,
         at: DateTime<Utc>,
     ) -> Result<Vec<PlanItemTransition>, TransitionError> {
-        if event == PlanItemEvent::Create || event == PlanItemEvent::Close {
-            return Err(TransitionError::InvalidTransition {
-                state: format!("{:?}", self.state),
-                event: format!("{:?}", event),
-            });
+        if matches!(event, PlanItemEvent::Create | PlanItemEvent::Close) {
+            return Err(self.invalid(event));
         }
         if event == PlanItemEvent::ParentResume {
             // Table 8.9 note 2: return to the state held before suspension.
-            if self.state != PlanItemState::Suspended {
+            // The target is dynamic, so this row lives in code rather than on
+            // the machines (which carry only static targets).
+            if self.state() != PlanItemState::Suspended {
                 return Err(self.invalid(event));
             }
             let fallback = match self.kind_class {
@@ -125,41 +145,63 @@ impl PlanItemInstance {
                 PlanItemKindClass::MilestoneListener => PlanItemState::Available,
             };
             let target = self.pre_suspend.take().unwrap_or(fallback);
-            self.enter(target, at);
-        } else {
-            let Some((from, to)) = self.kind_class.rule(event) else {
-                return Err(self.invalid(event));
-            };
-            if !from.contains(&self.state) {
-                return Err(self.invalid(event));
-            }
-            if to == PlanItemState::Suspended {
-                self.pre_suspend = Some(self.state);
-            }
-            self.enter(to, at);
+            self.enter_value(cmmn_state_to_value(target), at);
+            return Ok(vec![event.observable()]);
         }
+        // Decision by the restingstate interpreter over the class machine: a
+        // fresh interpreter per call (it is stateless w.r.t. the transition —
+        // its RefCell caches are inert for these flat, guard/action/delay-free
+        // machines — and it is not `Sync`, so it cannot be cached). `send`
+        // returns `Some(target)` when the (event, source) pair is legal and
+        // `None` otherwise.
+        let machine = machine_for(self.kind_class);
+        let interpreter = Interpreter::new(machine.clone());
+        let mut context = serde_json::json!({});
+        let payload = event_payload(event);
+        let guards = |_: &str, _: &serde_json::Value, _: &serde_json::Value| true;
+        let mut actions = |_: &str, _: &[serde_json::Value], _: &serde_json::Value| {};
+        let clock = MockClock::new(0);
+        let Some(next) = interpreter.send(
+            &self.state,
+            &payload,
+            &mut context,
+            &guards,
+            &mut actions,
+            &clock,
+        ) else {
+            return Err(self.invalid(event));
+        };
+        self.enter_value(next, at);
         Ok(vec![event.observable()])
     }
 
-    /// Enters `to`, maintaining suspension memory and lifecycle timestamps.
-    fn enter(&mut self, to: PlanItemState, at: DateTime<Utc>) {
-        if to == PlanItemState::Suspended {
-            self.pre_suspend = Some(self.state);
-        } else if self.state == PlanItemState::Suspended {
-            self.pre_suspend = None;
-        }
-        self.state = to;
+    /// Adopts a machine-produced target state, maintaining suspension memory
+    /// and lifecycle timestamps. `next` is always an atomic value naming one
+    /// of the eight plan item states — the machine transitions only ever
+    /// target these (their tables are built from `plan_item_state_name`).
+    fn enter_value(&mut self, next: StateValue, at: DateTime<Utc>) {
+        let to = value_to_cmmn_state(&next);
         match to {
-            PlanItemState::Active => self.started_at = Some(at),
-            PlanItemState::Completed => self.completed_at = Some(at),
-            PlanItemState::Terminated => self.terminated_at = Some(at),
+            Some(PlanItemState::Suspended) => self.pre_suspend = Some(self.state()),
+            Some(_) if self.state() == PlanItemState::Suspended => self.pre_suspend = None,
+            // `None` (a non-atomic or unknown target) is unreachable for
+            // machine-produced values; `self.state()` falls back to
+            // `Available` and timestamps below are simply not advanced.
+            _ => {}
+        }
+        self.state = next;
+        match to {
+            Some(PlanItemState::Active) => self.started_at = Some(at),
+            Some(PlanItemState::Completed) => self.completed_at = Some(at),
+            Some(PlanItemState::Terminated) => self.terminated_at = Some(at),
+            // Suspended, Enabled, Disabled, Failed, Available: no timestamp.
             _ => {}
         }
     }
 
     fn invalid(&self, event: PlanItemEvent) -> TransitionError {
         TransitionError::InvalidTransition {
-            state: format!("{:?}", self.state),
+            state: format!("{:?}", self.state()),
             event: format!("{:?}", event),
         }
     }
@@ -497,4 +539,229 @@ mod tests {
             vec![PlanItemTransition::Enable, PlanItemTransition::ManualStart]
         );
     }
+
+    fn fixed_task() -> PlanItemInstance {
+        PlanItemInstance::new(
+            PlanItemInstanceId::new("inst-a"),
+            PlanItemDefinitionId::new("task_a"),
+            None,
+            PlanItemKindClass::StageTask,
+            t(0),
+        )
+    }
+
+    /// The `state`/`pre_suspend` fields serialize byte-identically to the
+    /// pre-restingstate format: `StateValue::Atomic("Active")` renders as the
+    /// enum-derived `"Active"`, and the field set/order is unchanged. The
+    /// expected strings below are the literal JSON the hand-rolled tables
+    /// produced.
+    #[test]
+    fn instance_json_keeps_the_old_state_field_shape() {
+        let fresh = fixed_task();
+        assert_eq!(
+            serde_json::to_string(&fresh).unwrap(),
+            r#"{"id":"inst-a","definition_id":"task_a","parent":null,"state":"Available","kind_class":"StageTask","pre_suspend":null,"created_at":"2026-09-05T09:00:00Z","started_at":null,"completed_at":null,"terminated_at":null,"performer":null}"#
+        );
+
+        let mut suspended = fixed_task();
+        suspended.transition(PlanItemEvent::Start, t(1)).unwrap();
+        suspended.transition(PlanItemEvent::Suspend, t(2)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&suspended).unwrap(),
+            r#"{"id":"inst-a","definition_id":"task_a","parent":null,"state":"Suspended","kind_class":"StageTask","pre_suspend":"Active","created_at":"2026-09-05T09:00:00Z","started_at":"2026-09-05T09:01:00Z","completed_at":null,"terminated_at":null,"performer":null}"#
+        );
+
+        let mut resumed = suspended.clone();
+        resumed.transition(PlanItemEvent::Resume, t(3)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&resumed).unwrap(),
+            r#"{"id":"inst-a","definition_id":"task_a","parent":null,"state":"Active","kind_class":"StageTask","pre_suspend":null,"created_at":"2026-09-05T09:00:00Z","started_at":"2026-09-05T09:03:00Z","completed_at":null,"terminated_at":null,"performer":null}"#
+        );
+
+        // Old persisted snapshots deserialize into the same instance...
+        let parsed: PlanItemInstance =
+            serde_json::from_str(r#"{"id":"inst-a","definition_id":"task_a","parent":null,"state":"Suspended","kind_class":"StageTask","pre_suspend":"Active","created_at":"2026-09-05T09:00:00Z","started_at":"2026-09-05T09:01:00Z","completed_at":null,"terminated_at":null,"performer":null}"#)
+                .unwrap();
+        assert_eq!(parsed, suspended);
+        // ...and re-serialize byte-identically.
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            serde_json::to_string(&suspended).unwrap()
+        );
+        // A resumed copy loaded from the old snapshot behaves identically.
+        let mut parsed = parsed;
+        parsed.transition(PlanItemEvent::Resume, t(3)).unwrap();
+        assert_eq!(parsed.state(), PlanItemState::Active);
+        assert_eq!(parsed.started_at, Some(t(3)));
+        assert_eq!(parsed.pre_suspend, None);
+    }
+
+    #[test]
+    fn corrupted_state_field_is_rejected_at_deserialize_time() {
+        // The old derived enum Deserialize rejected unknown variant names; a
+        // corrupt `state` must fail to load rather than silently projecting to
+        // a wrong state.
+        for corrupt in [
+            r#"{"id":"inst-a","definition_id":"task_a","parent":null,"state":"Banana","kind_class":"StageTask","pre_suspend":null,"created_at":"2026-09-05T09:00:00Z","started_at":null,"completed_at":null,"terminated_at":null,"performer":null}"#,
+            // Compound/Parallel values never appear in the flat lifecycle.
+            r#"{"id":"inst-a","definition_id":"task_a","parent":null,"state":{"root":"Active"},"kind_class":"StageTask","pre_suspend":null,"created_at":"2026-09-05T09:00:00Z","started_at":null,"completed_at":null,"terminated_at":null,"performer":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PlanItemInstance>(corrupt).is_err(),
+                "corrupt state must not deserialize: {corrupt}"
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_instance_json_keeps_the_old_state_field_shape() {
+        let mut item = instance(PlanItemKindClass::MilestoneListener);
+        item.transition(PlanItemEvent::Occur, t(1)).unwrap();
+        assert_eq!(item.state(), PlanItemState::Completed);
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        assert_eq!(value["state"], "Completed");
+        assert_eq!(value["kind_class"], "MilestoneListener");
+        assert_eq!(value["pre_suspend"], serde_json::Value::Null);
+        assert_eq!(value["completed_at"], "2026-09-05T09:01:00Z");
+    }
+
+    /// Every (event, source) pair the spec tables declare legal drives the
+    /// instance to the same target as the removed hand-written tables, and
+    /// every pair the tables do not declare yields
+    /// [`TransitionError::InvalidTransition`]. The expected rows below are
+    /// transcribed directly from the spec (docs/spec-notes.md §2.1/§2.3) —
+    /// the same data the old `STAGE_TASK_RULES`/`MILESTONE_LISTENER_RULES`
+    /// constants carried.
+    #[test]
+    fn machine_decisions_cover_the_spec_tables_exactly() {
+        check_spec_table(
+            PlanItemKindClass::StageTask,
+            &STAGE_TASK_SPEC_ROWS,
+            &STAGE_TASK_SPEC_STATES,
+        );
+        check_spec_table(
+            PlanItemKindClass::MilestoneListener,
+            &MILESTONE_SPEC_ROWS,
+            &MILESTONE_SPEC_STATES,
+        );
+    }
+
+    fn check_spec_table(
+        class: PlanItemKindClass,
+        rows: &[(PlanItemEvent, &[PlanItemState], PlanItemState)],
+        states: &[PlanItemState],
+    ) {
+        // The 14 events `transition` decides via the machines (all 17 spec
+        // values except `create`/`close`, which are rejected before the
+        // machines, and `parentResume`, whose dynamic target is handled in
+        // code — all three are pinned by dedicated tests below).
+        const EVENTS: &[PlanItemEvent] = &[
+            PlanItemEvent::Enable,
+            PlanItemEvent::Start,
+            PlanItemEvent::ManualStart,
+            PlanItemEvent::Disable,
+            PlanItemEvent::Reenable,
+            PlanItemEvent::Suspend,
+            PlanItemEvent::Resume,
+            PlanItemEvent::Complete,
+            PlanItemEvent::Terminate,
+            PlanItemEvent::Exit,
+            PlanItemEvent::Fault,
+            PlanItemEvent::Reactivate,
+            PlanItemEvent::ParentSuspend,
+            PlanItemEvent::Occur,
+        ];
+        for event in EVENTS {
+            for source in states {
+                let mut item = instance(class);
+                item.state = cmmn_state_to_value(*source);
+                item.pre_suspend = None;
+                let expected = rows
+                    .iter()
+                    .find(|(row_event, _, _)| row_event == event)
+                    .and_then(|(_, from, to)| {
+                        if from.contains(source) {
+                            Some(*to)
+                        } else {
+                            None
+                        }
+                    });
+                match expected {
+                    Some(target) => {
+                        assert_eq!(
+                            item.transition(*event, t(9)),
+                            Ok(vec![event.observable()]),
+                            "{class:?} {source:?} --{event:?}-> must be legal"
+                        );
+                        assert_eq!(item.state(), target, "{class:?} {source:?} --{event:?}->");
+                    }
+                    None => {
+                        assert!(
+                            item.transition(*event, t(9)).is_err(),
+                            "{class:?} {source:?} --{event:?}-> must be illegal"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    use crate::runtime::state::PlanItemState as S;
+
+    const STAGE_TASK_SPEC_STATES: &[S] = &[
+        S::Available,
+        S::Enabled,
+        S::Disabled,
+        S::Active,
+        S::Suspended,
+        S::Failed,
+        S::Completed,
+        S::Terminated,
+    ];
+
+    const MILESTONE_SPEC_STATES: &[S] = &[S::Available, S::Suspended, S::Completed, S::Terminated];
+
+    type Row = (PlanItemEvent, &'static [S], S);
+    const STAGE_TASK_SPEC_ROWS: &[Row] = &[
+        (PlanItemEvent::Enable, &[S::Available], S::Enabled),
+        (PlanItemEvent::Start, &[S::Available], S::Active),
+        (PlanItemEvent::ManualStart, &[S::Enabled], S::Active),
+        (PlanItemEvent::Disable, &[S::Enabled], S::Disabled),
+        (PlanItemEvent::Reenable, &[S::Disabled], S::Enabled),
+        (PlanItemEvent::Suspend, &[S::Active], S::Suspended),
+        (PlanItemEvent::Resume, &[S::Suspended], S::Active),
+        (PlanItemEvent::Complete, &[S::Active], S::Completed),
+        (PlanItemEvent::Terminate, &[S::Active], S::Terminated),
+        (
+            PlanItemEvent::Exit,
+            &[
+                S::Available,
+                S::Enabled,
+                S::Disabled,
+                S::Active,
+                S::Suspended,
+                S::Failed,
+            ],
+            S::Terminated,
+        ),
+        (PlanItemEvent::Fault, &[S::Active], S::Failed),
+        (PlanItemEvent::Reactivate, &[S::Failed], S::Active),
+        (
+            PlanItemEvent::ParentSuspend,
+            &[S::Available, S::Enabled, S::Disabled, S::Active],
+            S::Suspended,
+        ),
+    ];
+
+    const MILESTONE_SPEC_ROWS: &[Row] = &[
+        (PlanItemEvent::Occur, &[S::Available], S::Completed),
+        (PlanItemEvent::Suspend, &[S::Available], S::Suspended),
+        (PlanItemEvent::Resume, &[S::Suspended], S::Available),
+        (
+            PlanItemEvent::Terminate,
+            &[S::Available, S::Suspended],
+            S::Terminated,
+        ),
+    ];
 }

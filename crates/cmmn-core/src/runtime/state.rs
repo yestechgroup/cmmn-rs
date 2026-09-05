@@ -1,8 +1,11 @@
 //! Runtime states and the guarded transition vocabulary.
 //!
-//! The state machines follow OMG CMMN 1.1 (`formal/2016-06-01`):
-//! Stage/Task per Table 8.8, EventListener/Milestone per Table 8.11, Case per
-//! Table 8.6, and top-down propagation per Table 8.9. See `docs/spec-notes.md`.
+//! The state machines follow OMG CMMN 1.1 (`formal/2016-06-01`): Stage/Task
+//! per Table 8.8, EventListener/Milestone per Table 8.11, Case per Table 8.6,
+//! and top-down propagation per Table 8.9. See `docs/spec-notes.md`. The plan
+//! item lifecycles are built as restingstate machines in
+//! `crate::state_machine`; the case-level machine stays hand-written in
+//! `crate::runtime::case`.
 
 use crate::definition::PlanItemTransition;
 
@@ -171,8 +174,9 @@ pub enum CaseTransition {
     Close,
 }
 
-/// The lifecycle class of a plan item, selecting its transition table:
-/// Stage/Task share Table 8.8, EventListener/Milestone share Table 8.11.
+/// The lifecycle class of a plan item, selecting its lifecycle machine:
+/// Stage/Task share CMMN 1.1 Table 8.8, EventListener/Milestone share
+/// Table 8.11. The machines live in `crate::state_machine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PlanItemKindClass {
     /// Stage and Task instances (Table 8.8).
@@ -181,136 +185,7 @@ pub enum PlanItemKindClass {
     MilestoneListener,
 }
 
-type Rule = (PlanItemEvent, &'static [PlanItemState], PlanItemState);
-
-/// Stage/Task transition rules — CMMN 1.1 Table 8.8. The dynamic `parentResume`
-/// row (target = pre-suspend state, note 2 of Table 8.9) is handled in code.
-const STAGE_TASK_RULES: &[Rule] = &[
-    (
-        PlanItemEvent::Enable,
-        &[PlanItemState::Available],
-        PlanItemState::Enabled,
-    ),
-    (
-        PlanItemEvent::Start,
-        &[PlanItemState::Available],
-        PlanItemState::Active,
-    ),
-    (
-        PlanItemEvent::ManualStart,
-        &[PlanItemState::Enabled],
-        PlanItemState::Active,
-    ),
-    (
-        PlanItemEvent::Disable,
-        &[PlanItemState::Enabled],
-        PlanItemState::Disabled,
-    ),
-    (
-        PlanItemEvent::Reenable,
-        &[PlanItemState::Disabled],
-        PlanItemState::Enabled,
-    ),
-    (
-        PlanItemEvent::Suspend,
-        &[PlanItemState::Active],
-        PlanItemState::Suspended,
-    ),
-    (
-        PlanItemEvent::Resume,
-        &[PlanItemState::Suspended],
-        PlanItemState::Active,
-    ),
-    (
-        PlanItemEvent::Complete,
-        &[PlanItemState::Active],
-        PlanItemState::Completed,
-    ),
-    (
-        PlanItemEvent::Terminate,
-        &[PlanItemState::Active],
-        PlanItemState::Terminated,
-    ),
-    (
-        PlanItemEvent::Exit,
-        &[
-            PlanItemState::Available,
-            PlanItemState::Enabled,
-            PlanItemState::Disabled,
-            PlanItemState::Active,
-            PlanItemState::Suspended,
-            PlanItemState::Failed,
-        ],
-        PlanItemState::Terminated,
-    ),
-    (
-        PlanItemEvent::Fault,
-        &[PlanItemState::Active],
-        PlanItemState::Failed,
-    ),
-    (
-        PlanItemEvent::Reactivate,
-        &[PlanItemState::Failed],
-        PlanItemState::Active,
-    ),
-    (
-        PlanItemEvent::ParentSuspend,
-        &[
-            PlanItemState::Available,
-            PlanItemState::Enabled,
-            PlanItemState::Disabled,
-            PlanItemState::Active,
-        ],
-        PlanItemState::Suspended,
-    ),
-];
-
-/// EventListener/Milestone transition rules — CMMN 1.1 Table 8.11. The
-/// `terminate` row merges the spec's `terminate` (`Available`) and
-/// `parent terminate` (`{Available, Suspended}`) rows, which share the same
-/// input event. `parentResume` is handled in code like for Stage/Task; note
-/// that Table 8.9 propagates suspension into these items as plain `suspend`,
-/// so they have no `parentSuspend` row.
-const MILESTONE_LISTENER_RULES: &[Rule] = &[
-    (
-        PlanItemEvent::Occur,
-        &[PlanItemState::Available],
-        PlanItemState::Completed,
-    ),
-    (
-        PlanItemEvent::Suspend,
-        &[PlanItemState::Available],
-        PlanItemState::Suspended,
-    ),
-    (
-        PlanItemEvent::Resume,
-        &[PlanItemState::Suspended],
-        PlanItemState::Available,
-    ),
-    (
-        PlanItemEvent::Terminate,
-        &[PlanItemState::Available, PlanItemState::Suspended],
-        PlanItemState::Terminated,
-    ),
-];
-
 impl PlanItemKindClass {
-    /// Looks up the transition rule for `event` in this class's spec table:
-    /// the legal source states and the target state.
-    pub(crate) fn rule(
-        self,
-        event: PlanItemEvent,
-    ) -> Option<(&'static [PlanItemState], PlanItemState)> {
-        let table = match self {
-            Self::StageTask => STAGE_TASK_RULES,
-            Self::MilestoneListener => MILESTONE_LISTENER_RULES,
-        };
-        table
-            .iter()
-            .find(|(candidate, _, _)| *candidate == event)
-            .map(|(_, from, to)| (*from, *to))
-    }
-
     /// The event a child instance receives when its parent stage undergoes
     /// `parent_event` — CMMN 1.1 Table 8.9 (top-down propagation). `None`
     /// means the parent transition does not propagate (e.g. `fault`, which

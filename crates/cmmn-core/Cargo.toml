@@ -16,6 +16,8 @@ uuid = { workspace = true }
 dsntk-feel = { workspace = true }
 dsntk-feel-parser = { workspace = true }
 dsntk-feel-evaluator = { workspace = true }
+xstate-core = { workspace = true }
+xstate-ir = { workspace = true }
 
 [lints]
 workspace = true

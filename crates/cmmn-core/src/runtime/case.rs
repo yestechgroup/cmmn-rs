@@ -1440,6 +1440,58 @@ mod tests {
     }
 
     #[test]
+    fn full_case_snapshot_state_fields_keep_the_old_serde_shape() {
+        // The plan item `state`/`pre_suspend` fields inside a full case
+        // snapshot render byte-identically to the pre-restingstate format:
+        // field names and order are unchanged and the machine `StateValue`
+        // serializes exactly like the old derived enum. Each assertion checks
+        // a contiguous slice of the compact JSON of a driven case.
+        let (mut case, ids) = started_case();
+
+        let json = serde_json::to_string(&case).unwrap();
+        assert!(
+            json.contains(r#""state":"Active","kind_class":"StageTask","pre_suspend":null"#),
+            "root starts Active: {json}"
+        );
+        assert!(
+            json.contains(r#""state":"Available","kind_class":"StageTask","pre_suspend":null"#),
+            "dormant children start Available: {json}"
+        );
+
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
+            .unwrap();
+        case.transition(CaseTransition::Suspend, t(2)).unwrap();
+        let json = serde_json::to_string(&case).unwrap();
+        assert!(
+            json.contains(r#""state":"Suspended","kind_class":"StageTask","pre_suspend":"Active""#),
+            "task_a suspended from Active records its pre-suspend state: {json}"
+        );
+        assert!(
+            json.contains(
+                r#""state":"Suspended","kind_class":"StageTask","pre_suspend":"Available""#
+            ),
+            "task_b suspended from Available records its pre-suspend state: {json}"
+        );
+        assert!(
+            json.contains(
+                r#""state":"Suspended","kind_class":"MilestoneListener","pre_suspend":"Available""#
+            ),
+            "the milestone suspends through its own table (plain suspend): {json}"
+        );
+
+        case.transition(CaseTransition::Resume, t(3)).unwrap();
+        let json = serde_json::to_string(&case).unwrap();
+        assert!(
+            json.contains(r#""state":"Active","kind_class":"StageTask","pre_suspend":null"#),
+            "resume clears the suspension memory: {json}"
+        );
+        assert!(
+            json.contains(r#""state":"Available","kind_class":"StageTask","pre_suspend":null"#),
+            "previously-Available children return to Available: {json}"
+        );
+    }
+
+    #[test]
     fn every_case_level_transition_records_each_event_exactly_once() {
         // The history is the event log: a transition must append exactly
         // the events it returns, in order, without duplicates. Case-level
