@@ -1,6 +1,8 @@
 //! Engine-level errors.
 
+use chrono::{DateTime, Utc};
 use cmmn_core::definition::DefinitionError;
+use cmmn_core::duration::DurationError;
 use cmmn_core::expression::ExpressionError;
 use cmmn_core::runtime::{CaseState, TransitionError};
 use thiserror::Error;
@@ -32,9 +34,64 @@ pub enum EngineError {
         /// The definition the engine was built with.
         engine: String,
     },
+    /// A caller-driven timer action was rejected.
+    #[error(transparent)]
+    Timer(#[from] TimerError),
+    /// A user event was raised on an instance that is not a `User` event
+    /// listener (Table 8.11 `occur`: only User event listeners consume
+    /// raised user events; timers elapse via `TimerFired`).
+    #[error(
+        "user events can only be raised on `User` event listener instances, but `{instance_id}` is not one"
+    )]
+    UserEventOnNonUserListener {
+        /// The targeted plan item instance.
+        instance_id: String,
+    },
+    /// A timer event listener carries an ISO-8601 duration that could not be
+    /// parsed (engine construction; like FEEL, bad timer expressions fail
+    /// fast).
+    #[error("timer event listener `{plan_item_id}` has an invalid ISO-8601 duration: {error}")]
+    TimerDuration {
+        /// The timer event listener plan item.
+        plan_item_id: String,
+        /// Why the duration string is invalid.
+        error: DurationError,
+    },
     /// Discretionary planning failed.
     #[error(transparent)]
     Planning(#[from] PlanningError),
+}
+
+/// A failure of a caller-driven timer action or deadline query.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum TimerError {
+    /// The action targeted a plan item instance that is not a timer event
+    /// listener.
+    #[error("instance `{instance_id}` is not a timer event listener")]
+    NotTimerListener {
+        /// The targeted plan item instance.
+        instance_id: String,
+    },
+    /// The instance is not currently listening (not `Available`, or an
+    /// ancestor stage is not `Active`).
+    #[error("timer `{instance_id}` is not armed: {reason}")]
+    NotArmed {
+        /// The timer event listener instance.
+        instance_id: String,
+        /// Why the instance is not listening right now.
+        reason: String,
+    },
+    /// The timer's duration has not yet elapsed: the fire was injected too
+    /// early.
+    #[error("timer `{instance_id}` is not due: its deadline `{deadline}` is after `{at}`")]
+    NotDue {
+        /// The timer event listener instance.
+        instance_id: String,
+        /// The instant the timer elapses.
+        deadline: DateTime<Utc>,
+        /// The instant the premature fire was injected.
+        at: DateTime<Utc>,
+    },
 }
 
 /// A failure raised while planning a discretionary item (CMMN 1.1 §8.7).

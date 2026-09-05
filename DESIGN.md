@@ -146,13 +146,70 @@ Decisions and M2b scope cuts (documented deviations):
   planning-table index and eagerly parses applicability rule conditions
   (bad FEEL fails construction), like sentry if-parts.
 
+## Timer event listeners (M2c, caller-driven, §5.4.2.1 / Table 8.11)
+
+The engine never schedules internally — it exposes *derived* deadlines and
+accepts injected fires:
+
+- **Model.** `EventListenerDefinition::Timer { duration_iso }` stores a
+  literal ISO-8601 duration string. Deviation from spec Table 5.19 (the
+  `timerExpression` is an *expression* over ISO-8601 date/time/duration/
+  interval; `timerStart` start triggers, Tables 5.20/5.21, and repeating
+  intervals `R<n>/` are deferred — see "Deferred (M3+)"). Durations are
+  parsed by `cmmn_core::duration::parse_iso8601_duration` at **engine
+  construction** (bad ISO-8601 fails like bad FEEL); a `Timer` without a
+  duration is rejected by `CaseDefinition::validate` (deviation: the spec
+  leaves `timerExpression` optional — a duration-less timer could never
+  elapse). `Y`/`M` (years/months) designators are rejected by the parser —
+  their length is calendar-dependent and `chrono::Duration` is linear.
+- **Lifecycle.** Timer listeners share the EventListener/Milestone table
+  (Table 8.11: `Available`/`Suspended`/`Completed`/`Terminated`); elapsing =
+  `occur` = the ordinary `occur` transition, observed by sentries as the
+  `occur` standard event of the listener. Per spec there is **no timer
+  on-part type**: `OnPart` subclasses are only `CaseFileItemOnPart` and
+  `PlanItemOnPart` (§5.4.6), and downstream wiring happens through the
+  listener's `occur`. A plan item defined by an EventListener must not carry
+  entry or exit criteria (Table 5.24 — validation enforces it), so a timer
+  starts listening on creation, not on a criterion. (The spec's hook for
+  "start counting only when X happens" is `timerStart`, deferred.)
+- **Arming rule (documented, replay-derived).** A Timer listener is armed
+  while its instance is `Available` **and** every ancestor stage instance is
+  `Active`; the engine instantiates the whole containment tree at case
+  start, while per Table 8.11 an EventListener is *created* — starts
+  listening — when its parent stage becomes `Active` (or at case start for
+  children of the plan model). The timer's start instant is the later of the
+  instance's own current-`Available`-window opening (`created_at`, or the
+  timestamp of its most recent `resume` into `Available`, from history) and
+  the `started_at` of each currently-`Active` ancestor.
+- **Suspension (documented rule; spec-silent).** A `Suspended` listener is
+  not armed (a suspended case performs no work and `Suspended` is not a
+  waiting-to-elapse state), and every fresh entry into `Available` restarts
+  the **full duration** — no countdown is kept across suspensions, keeping
+  deadlines a pure function of definition + state + history (replay
+  invariant). This is the "time is not elapsing while not listening" reading
+  of Table 8.11; the spec has no timer-suspension semantics.
+- **Engine surface (cmmn-engine).** `CaseEngine::timer_deadlines(case)`
+  lists armed timers with absolute deadlines; `due_timers(case, at)` filters
+  to those whose deadline `at` has passed. An external scheduler injects
+  `CaseAction::TimerFired(instance)` with a timestamp `at ≥ deadline`;
+  `apply` validates — active case, known instance, Timer definition, armed,
+  due — then dispatches the ordinary `occur`. The resulting
+  `CaseEvent::PlanItemOccurred` (no separate timer event) flows through the
+  existing sentry/replay machinery, so a fired timer can enable downstream
+  plan items or exit criteria (e.g. the fixture's `verification_timeout`
+  exiting `verify_identity`). `CaseAction::UserEvent` is conversely
+  restricted to **User** event listeners (`UserEventOnNonUserListener`);
+  milestones fire only through their entry criteria.
+
 ## Deferred (M3+)
 
 - Discretionary stages, planning into non-Active contexts (incl.
   reactivation-driven planning at the case plan model), role enforcement
 - Parameter mapping / binding, process & case task implementations, decision tasks (DMN)
-- Entry-criterion-driven / milestone repetition (see above)
-- Timers (caller-driven), `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
+- Timer start triggers (`timerStart`/`StartTrigger`, §5.4.2.1), ISO-8601
+  date/interval timer expressions and `R<n>/` repeating-interval repetition,
+  entry-criterion-driven / milestone repetition (see above)
+- `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
 - Persistence/backends (the event log is the seam)
 
 ## Conventions

@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 
 use crate::definition::DefinitionError;
 use crate::definition::case_file::CaseFileModel;
+use crate::definition::event_listener::EventListenerDefinition;
 use crate::definition::plan::CasePlanModel;
 use crate::definition::plan_item::PlanItemKind;
 use crate::definition::planning::{PlanningTable, PlanningTableContext};
@@ -36,14 +37,16 @@ impl CaseDefinition {
     /// Checks the case plan root, stage child references, acyclicity of the
     /// stage and case file hierarchies, criterion/sentry references, sentry
     /// on-part references, task role references, rule applicability
-    /// (Table 5.51/5.55), and planning table / discretionary item structure
-    /// (§5.4.9).
+    /// (Table 5.51/5.55), per-kind criteria restrictions and timer
+    /// constraints (Table 5.24/§5.4.2.1), and planning table / discretionary
+    /// item structure (§5.4.9).
     pub fn validate(&self) -> Result<(), DefinitionError> {
         self.validate_plan()?;
         self.validate_sentries()?;
         self.validate_case_file()?;
         self.validate_roles()?;
         self.validate_rules()?;
+        self.validate_kind_constraints()?;
         self.validate_planning()?;
         Ok(())
     }
@@ -252,6 +255,51 @@ impl CaseDefinition {
                         plan_item_id: item_id.to_string(),
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates per-kind criteria and timer constraints (Table 5.24,
+    /// §5.4.2.1): a plan item defined by an EventListener must not carry
+    /// entry or exit criteria, a plan item defined by a Milestone must not
+    /// carry exit criteria, and a Timer event listener must carry an
+    /// ISO-8601 duration (M2c requirement; the spec's `timerExpression` is
+    /// optional — the string itself is parsed at engine construction).
+    fn validate_kind_constraints(&self) -> Result<(), DefinitionError> {
+        for (item_id, item) in &self.plan_model.plan_items {
+            match &item.kind {
+                PlanItemKind::EventListener(EventListenerDefinition::Timer {
+                    duration_iso: None,
+                }) => {
+                    return Err(DefinitionError::TimerDurationMissing {
+                        plan_item_id: item_id.to_string(),
+                    });
+                }
+                PlanItemKind::EventListener(_) => {}
+                _ => continue,
+            }
+            let plan_item_kind = "event listener";
+            for (has_criteria, criterion_kind) in [
+                (!item.entry_criteria.is_empty(), "entry"),
+                (!item.exit_criteria.is_empty(), "exit"),
+            ] {
+                if has_criteria {
+                    return Err(DefinitionError::ForbiddenCriteria {
+                        plan_item_id: item_id.to_string(),
+                        criterion_kind,
+                        plan_item_kind,
+                    });
+                }
+            }
+        }
+        for (item_id, item) in &self.plan_model.plan_items {
+            if matches!(item.kind, PlanItemKind::Milestone(_)) && !item.exit_criteria.is_empty() {
+                return Err(DefinitionError::ForbiddenCriteria {
+                    plan_item_id: item_id.to_string(),
+                    criterion_kind: "exit",
+                    plan_item_kind: "milestone",
+                });
             }
         }
         Ok(())
@@ -547,7 +595,8 @@ mod tests {
     use super::*;
     use crate::definition::sentry::{CaseFileItemTransition, PlanItemTransition, Sentry};
     use crate::definition::{
-        CaseFileItemDefinition, EventListenerDefinition, Multiplicity, PlanItemControl, Rule,
+        CaseFileItemDefinition, EventListenerDefinition, Multiplicity, PlanItemControl,
+        PlanItemDefinition, Rule,
     };
     use crate::expression::{Expression, ExpressionLanguage};
     use crate::ids::SentryId;
@@ -899,6 +948,105 @@ mod tests {
         cfi.children = vec![CaseFileItemId::new("shared")];
         case.case_file_model.children =
             vec![CaseFileItemId::new("cfi_1"), CaseFileItemId::new("shared")];
+        assert_eq!(case.validate(), Ok(()));
+    }
+
+    fn listener_item(id: &str, listener: EventListenerDefinition) -> PlanItemDefinition {
+        PlanItemDefinition {
+            id: PlanItemDefinitionId::new(id),
+            name: id.to_owned(),
+            kind: PlanItemKind::EventListener(listener),
+            entry_criteria: Vec::new(),
+            exit_criteria: Vec::new(),
+            control: None,
+        }
+    }
+
+    #[test]
+    fn rejects_entry_criteria_on_event_listener() {
+        // Table 5.24: a plan item defined by an EventListener MUST NOT have
+        // entry criteria — its `occur` is driven by the listened-for event,
+        // not by sentries.
+        let mut case = good_case();
+        let mut listener = listener_item("listener_1", EventListenerDefinition::User);
+        listener.entry_criteria = vec![criterion("crit_1", "sentry_1")];
+        case.plan_model
+            .plan_items
+            .insert(listener.id.clone(), listener);
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::ForbiddenCriteria {
+                plan_item_id: "listener_1".to_owned(),
+                criterion_kind: "entry",
+                plan_item_kind: "event listener",
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_exit_criteria_on_event_listener_and_milestone() {
+        // Table 5.24: exit criteria are forbidden on plan items defined by
+        // an EventListener or a Milestone.
+        let mut case = good_case();
+        let mut listener = listener_item("listener_1", EventListenerDefinition::User);
+        listener.exit_criteria = vec![criterion("crit_1", "sentry_1")];
+        case.plan_model
+            .plan_items
+            .insert(listener.id.clone(), listener);
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::ForbiddenCriteria {
+                plan_item_id: "listener_1".to_owned(),
+                criterion_kind: "exit",
+                plan_item_kind: "event listener",
+            })
+        );
+
+        let mut case = good_case();
+        let mut milestone = milestone_item("milestone_1", "crit_1", "sentry_1");
+        milestone.exit_criteria = vec![criterion("crit_2", "sentry_1")];
+        case.plan_model
+            .plan_items
+            .insert(milestone.id.clone(), milestone);
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::ForbiddenCriteria {
+                plan_item_id: "milestone_1".to_owned(),
+                criterion_kind: "exit",
+                plan_item_kind: "milestone",
+            })
+        );
+    }
+
+    #[test]
+    fn timer_listener_needs_a_duration_and_a_user_listener_may_lack_one() {
+        // A Timer event listener must carry an ISO-8601 duration (M2c
+        // requirement, see DESIGN.md); a User listener has no duration.
+        let mut case = good_case();
+        let listener = listener_item(
+            "timer_1",
+            EventListenerDefinition::Timer { duration_iso: None },
+        );
+        case.plan_model
+            .plan_items
+            .insert(listener.id.clone(), listener);
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::TimerDurationMissing {
+                plan_item_id: "timer_1".to_owned(),
+            })
+        );
+
+        let mut case = good_case();
+        let timer = listener_item(
+            "timer_1",
+            EventListenerDefinition::Timer {
+                duration_iso: Some("PT72H".to_owned()),
+            },
+        );
+        case.plan_model.plan_items.insert(timer.id.clone(), timer);
+        let user = listener_item("listener_1", EventListenerDefinition::User);
+        case.plan_model.plan_items.insert(user.id.clone(), user);
         assert_eq!(case.validate(), Ok(()));
     }
 

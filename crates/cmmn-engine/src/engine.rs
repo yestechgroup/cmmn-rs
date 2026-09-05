@@ -12,10 +12,12 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use cmmn_core::definition::{
-    CaseDefinition, CaseFileItemTransition, OnPart, PlanItemKind, PlanningTableContext, Rule,
+    CaseDefinition, CaseFileItemTransition, EventListenerDefinition, OnPart, PlanItemKind,
+    PlanningTableContext, Rule,
 };
+use cmmn_core::duration::parse_iso8601_duration;
 use cmmn_core::event::CaseEvent;
 use cmmn_core::expression::Expression;
 use cmmn_core::ids::{
@@ -29,7 +31,7 @@ use cmmn_core::runtime::{
 use indexmap::IndexMap;
 
 use crate::action::CaseAction;
-use crate::error::{EngineError, PlanningError};
+use crate::error::{EngineError, PlanningError, TimerError};
 use crate::run_state::{OnPartIndex, OnPartKey, RunState};
 use crate::scope::evaluate_expression;
 
@@ -63,6 +65,10 @@ pub struct CaseEngine {
     applicability: IndexMap<ApplicabilityRuleId, Expression>,
     /// Planning table per context plan item definition (Stage or User task).
     table_by_context: HashMap<PlanItemDefinitionId, PlanningTableId>,
+    /// Timer event listener durations, eagerly parsed at construction
+    /// (Table 5.19 `timerExpression`; invalid ISO-8601 fails construction
+    /// like bad FEEL does).
+    timer_durations: HashMap<PlanItemDefinitionId, Duration>,
 }
 
 /// One discretionary item offered for planning right now.
@@ -128,6 +134,18 @@ impl CaseEngine {
                 .entry(context_id.clone())
                 .or_insert_with(|| table.id.clone());
         }
+        let mut timer_durations = HashMap::new();
+        for (item_id, item) in &model.plan_model.plan_items {
+            let Some(source) = timer_duration_iso(&item.kind) else {
+                continue;
+            };
+            let parsed =
+                parse_iso8601_duration(source).map_err(|error| EngineError::TimerDuration {
+                    plan_item_id: item_id.to_string(),
+                    error,
+                })?;
+            timer_durations.insert(item_id.clone(), parsed);
+        }
         let mut on_part_index: OnPartIndex = HashMap::new();
         for sentry in model.plan_model.sentries.values() {
             for (position, on_part) in sentry.on_parts.iter().enumerate() {
@@ -187,6 +205,7 @@ impl CaseEngine {
             kind_classes,
             applicability,
             table_by_context,
+            timer_durations,
         })
     }
 
@@ -345,14 +364,10 @@ impl CaseEngine {
                 &mut events,
                 &mut terminal,
             )?,
-            CaseAction::UserEvent(id) => self.dispatch_item(
-                case,
-                &id,
-                PlanItemEvent::Occur,
-                at,
-                &mut events,
-                &mut terminal,
-            )?,
+            CaseAction::UserEvent(id) => {
+                self.user_event(case, &id, at, &mut events, &mut terminal)?
+            }
+            CaseAction::TimerFired(id) => self.timer_fired(case, &id, at, &mut events)?,
             CaseAction::Plan { item, context } => {
                 self.plan(case, item, context, at, &mut events)?
             }
@@ -897,6 +912,175 @@ impl CaseEngine {
     }
 
     // ------------------------------------------------------------------
+    // Timer event listeners (M2c, caller-driven; DESIGN.md "Timer event
+    // listeners")
+    // ------------------------------------------------------------------
+
+    /// The currently armed timer deadlines of `case`: every Timer event
+    /// listener instance that is listening right now (its state is
+    /// `Available` and every ancestor stage instance is `Active`), paired
+    /// with the instant its ISO-8601 duration elapses, ordered by deadline.
+    ///
+    /// A deadline is a pure function of the case state and history — no
+    /// engine-side timer state exists. The arming rule is documented in
+    /// DESIGN.md ("Timer event listeners"); in short: a listener becomes
+    /// armed when it would be *created* per Table 8.11 — i.e. when its
+    /// enclosing stage becomes `Active` (or the case starts, for children of
+    /// the plan model) — and each `resume` from `Suspended` opens a fresh
+    /// availability window that restarts the full duration. A scheduler can
+    /// poll [`Self::due_timers`] and fire with
+    /// [`CaseAction::TimerFired`](crate::CaseAction::TimerFired).
+    pub fn timer_deadlines(&self, case: &CaseInstance) -> Vec<(PlanItemInstanceId, DateTime<Utc>)> {
+        let mut deadlines: Vec<(PlanItemInstanceId, DateTime<Utc>)> = case
+            .plan_items
+            .keys()
+            .filter_map(|id| self.timer_due(case, id).map(|due| (id.clone(), due)))
+            .collect();
+        deadlines.sort_by_key(|(_, due)| *due);
+        deadlines
+    }
+
+    /// The armed timer deadlines whose instant has passed: the timers an
+    /// external scheduler may fire right now via
+    /// [`CaseAction::TimerFired`](crate::CaseAction::TimerFired) (at a
+    /// timestamp at or after their deadline).
+    pub fn due_timers(
+        &self,
+        case: &CaseInstance,
+        at: DateTime<Utc>,
+    ) -> Vec<(PlanItemInstanceId, DateTime<Utc>)> {
+        self.timer_deadlines(case)
+            .into_iter()
+            .filter(|(_, due)| *due <= at)
+            .collect()
+    }
+
+    /// Applies `CaseAction::UserEvent` (Table 8.11 `occur` for `User` event
+    /// listeners, §5.4.2.2). Raises on instances that are not `User` event
+    /// listeners: milestones fire through their entry criteria and timer
+    /// listeners only through [`Self::timer_fired`].
+    fn user_event(
+        &self,
+        case: &mut CaseInstance,
+        id: &PlanItemInstanceId,
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+        terminal: &mut Vec<PlanItemInstanceId>,
+    ) -> Result<(), EngineError> {
+        self.require_active(case)?;
+        let Some(instance) = case.plan_item(id) else {
+            return Err(EngineError::Transition(TransitionError::UnknownInstance {
+                id: id.to_string(),
+            }));
+        };
+        if !matches!(
+            self.model.plan_model.plan_items.get(&instance.definition_id),
+            Some(item) if matches!(item.kind, PlanItemKind::EventListener(EventListenerDefinition::User))
+        ) {
+            return Err(EngineError::UserEventOnNonUserListener {
+                instance_id: id.to_string(),
+            });
+        }
+        self.dispatch_item(case, id, PlanItemEvent::Occur, at, events, terminal)
+    }
+
+    /// Applies `CaseAction::TimerFired`: the duration of an armed Timer
+    /// event listener has elapsed (Table 8.11 `occur`). Validates that the
+    /// instance is an armed timer listener whose derived deadline `at` has
+    /// reached, then dispatches the ordinary `occur` transition — the
+    /// resulting [`CaseEvent::PlanItemOccurred`] flows into the sentry
+    /// machinery like any other occurrence, so no separate event or replay
+    /// bookkeeping is needed.
+    fn timer_fired(
+        &self,
+        case: &mut CaseInstance,
+        id: &PlanItemInstanceId,
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+    ) -> Result<(), EngineError> {
+        self.require_active(case)?;
+        let Some(instance) = case.plan_item(id) else {
+            return Err(EngineError::Transition(TransitionError::UnknownInstance {
+                id: id.to_string(),
+            }));
+        };
+        if !self.timer_durations.contains_key(&instance.definition_id) {
+            return Err(EngineError::Timer(TimerError::NotTimerListener {
+                instance_id: id.to_string(),
+            }));
+        }
+        let Some(deadline) = self.timer_due(case, id) else {
+            let state = instance.state();
+            let reason = if state != PlanItemState::Available {
+                format!("its state is `{state:?}`, not `Available`")
+            } else {
+                "an ancestor stage instance is not `Active`".to_owned()
+            };
+            return Err(EngineError::Timer(TimerError::NotArmed {
+                instance_id: id.to_string(),
+                reason,
+            }));
+        };
+        if at < deadline {
+            return Err(EngineError::Timer(TimerError::NotDue {
+                instance_id: id.to_string(),
+                deadline,
+                at,
+            }));
+        }
+        let emitted = case.dispatch_plan_item_event(id, PlanItemEvent::Occur, at)?;
+        events.extend(emitted);
+        Ok(())
+    }
+
+    /// The deadline of the timer event listener instance `id`, if it is
+    /// currently armed: its state is `Available`, its ancestor stage
+    /// instances are all `Active`, and its definition carries a duration.
+    ///
+    /// The timer's start instant is the later of
+    /// - the moment the instance's current `Available` window opened — its
+    ///   `created_at`, or the timestamp of its most recent `resume` into
+    ///   `Available` (its own, or via parent propagation) — and
+    /// - the moment each currently-`Active` ancestor stage instance became
+    ///   active (`started_at`), because the engine instantiates the whole
+    ///   containment tree at case start while per Table 8.11 an event
+    ///   listener is *created* when its parent stage becomes `Active`.
+    ///
+    /// `Suspended` instances are not armed, and every fresh entry into
+    /// `Available` restarts the full duration — the documented M2c rule for
+    /// the spec-silent suspension case (DESIGN.md).
+    fn timer_due(&self, case: &CaseInstance, id: &PlanItemInstanceId) -> Option<DateTime<Utc>> {
+        let instance = case.plan_item(id)?;
+        if instance.state() != PlanItemState::Available {
+            return None;
+        }
+        let duration = self.timer_durations.get(&instance.definition_id)?;
+        let mut anchor = instance.created_at;
+        for record in case.history().iter().rev() {
+            if let CaseEvent::PlanItemResumed { item, .. } = &record.event
+                && item == id
+            {
+                anchor = record.timestamp;
+                break;
+            }
+        }
+        let mut ancestor = instance.parent.clone();
+        while let Some(parent_id) = ancestor {
+            let parent = case.plan_item(&parent_id)?;
+            if parent.state() != PlanItemState::Active {
+                return None;
+            }
+            if let Some(started_at) = parent.started_at
+                && started_at > anchor
+            {
+                anchor = started_at;
+            }
+            ancestor = parent.parent.clone();
+        }
+        anchor.checked_add_signed(*duration)
+    }
+
+    // ------------------------------------------------------------------
     // Discretionary planning (§8.7, Table 8.13)
     // ------------------------------------------------------------------
 
@@ -979,12 +1163,11 @@ impl CaseEngine {
                 context_id: context_definition.to_string(),
             }));
         };
-        let table = self
-            .model
-            .plan_model
-            .planning_tables
-            .get(&table_id)
-            .expect("index and model agree");
+        let Some(table) = self.model.plan_model.planning_tables.get(&table_id) else {
+            return Err(EngineError::Planning(PlanningError::ContextWithoutTable {
+                context_id: context_definition.to_string(),
+            }));
+        };
         if !self.table_applies(case, table)? {
             return Err(EngineError::Planning(PlanningError::ItemNotApplicable {
                 item_id: item.to_string(),
@@ -1123,6 +1306,17 @@ fn kind_class(kind: &PlanItemKind) -> PlanItemKindClass {
     }
 }
 
+/// The ISO-8601 duration source of a Timer event listener definition kind,
+/// if it is one.
+fn timer_duration_iso(kind: &PlanItemKind) -> Option<&str> {
+    match kind {
+        PlanItemKind::EventListener(EventListenerDefinition::Timer {
+            duration_iso: Some(source),
+        }) => Some(source),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1141,6 +1335,11 @@ mod tests {
 
     fn t(minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 9, 5, 13, minute, 0).unwrap()
+    }
+
+    /// `t(0)` plus a linear minute offset (unbounded, unlike `t`).
+    fn after(minutes: u64) -> DateTime<Utc> {
+        t(0) + chrono::Duration::minutes(minutes as i64)
     }
 
     fn pid(id: &str) -> PlanItemDefinitionId {
@@ -1234,6 +1433,19 @@ mod tests {
             id: pid(id),
             name: id.to_owned(),
             kind: PlanItemKind::EventListener(EventListenerDefinition::User),
+            entry_criteria: Vec::new(),
+            exit_criteria: Vec::new(),
+            control: None,
+        }
+    }
+
+    fn timer_listener(id: &str, duration_iso: &str) -> PlanItemDefinition {
+        PlanItemDefinition {
+            id: pid(id),
+            name: id.to_owned(),
+            kind: PlanItemKind::EventListener(EventListenerDefinition::Timer {
+                duration_iso: Some(duration_iso.to_owned()),
+            }),
             entry_criteria: Vec::new(),
             exit_criteria: Vec::new(),
             control: None,
@@ -1650,6 +1862,385 @@ mod tests {
             CaseEvent::PlanItemTerminated { definition, .. } if *definition == pid("task_t"))));
         assert_eq!(state_of(&case, "task_t"), PlanItemState::Terminated);
         assert_eq!(state_of(&case, "listener_l"), PlanItemState::Completed);
+    }
+
+    // ------------------------------------------------------------------
+    // Timer event listeners (M2c, caller-driven; DESIGN.md "Timer event listeners")
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn root_timer_is_armed_at_start_and_due_timers_report_its_deadline() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_g", "timer_t"], false),
+                task("task_g", &[criterion("crit_g", "sentry_go")]),
+                timer_listener("timer_t", "PT1H"),
+            ],
+            vec![sentry(
+                "sentry_go",
+                vec![on_item("timer_t", PlanItemTransition::Occur)],
+                None,
+            )],
+            vec![],
+        ))
+        .unwrap();
+        let (case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Available);
+        // A timer child of the plan model is armed as soon as the case
+        // starts (its only ancestor, the root stage, is Active); the
+        // deadline is the case start plus the duration.
+        let deadlines = engine.timer_deadlines(&case);
+        assert_eq!(deadlines.len(), 1);
+        assert_eq!(deadlines[0].0, id_of(&case, "timer_t"));
+        assert_eq!(deadlines[0].1, after(60));
+        // `due_timers` filters on the caller's clock.
+        assert!(engine.due_timers(&case, t(59)).is_empty());
+        assert_eq!(engine.due_timers(&case, after(60)).len(), 1);
+    }
+
+    #[test]
+    fn firing_before_the_deadline_is_rejected_and_after_it_occurs_and_cascades() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_g", "timer_t"], false),
+                task("task_g", &[criterion("crit_g", "sentry_go")]),
+                timer_listener("timer_t", "PT1H"),
+            ],
+            vec![sentry(
+                "sentry_go",
+                vec![on_item("timer_t", PlanItemTransition::Occur)],
+                None,
+            )],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        let timer = id_of(&case, "timer_t");
+
+        // A premature fire is rejected and leaves the listener listening.
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(timer.clone()), t(30))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotDue { .. })
+        ));
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Available);
+        assert_eq!(state_of(&case, "task_g"), PlanItemState::Available);
+
+        // At the deadline the timer elapses (`occur` → Completed) and the
+        // ordinary sentry machinery fires the downstream entry criterion.
+        let events = engine
+            .apply(&mut case, CaseAction::TimerFired(timer), after(60))
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            CaseEvent::PlanItemOccurred { definition, .. } if *definition == pid("timer_t"))));
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Completed);
+        assert!(sentry_satisfied(&events, "sentry_go", "task_g"));
+        assert_eq!(state_of(&case, "task_g"), PlanItemState::Enabled);
+
+        // A second fire finds the completed listener disarmed.
+        let timer = id_of(&case, "timer_t");
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(timer), after(61))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotArmed { .. })
+        ));
+    }
+
+    #[test]
+    fn timer_under_a_stage_arms_only_when_the_stage_becomes_active() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["stage_s"], false),
+                stage("stage_s", &["timer_t"], false),
+                timer_listener("timer_t", "PT10M"),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        // The engine instantiates the containment tree at case start, but
+        // per Table 8.11 the listener is only *created* (and its clock only
+        // starts) when the enclosing stage becomes Active.
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Enabled);
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Available);
+        assert!(engine.timer_deadlines(&case).is_empty());
+        assert!(engine.due_timers(&case, t(59)).is_empty());
+
+        // The stage starts at t(5): the timer is armed with deadline t(15).
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(5),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Active);
+        let deadlines = engine.timer_deadlines(&case);
+        assert_eq!(deadlines.len(), 1);
+        assert_eq!(deadlines[0].0, id_of(&case, "timer_t"));
+        assert_eq!(deadlines[0].1, t(15));
+
+        let timer = id_of(&case, "timer_t");
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(timer.clone()), t(12))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotDue { .. })
+        ));
+        engine
+            .apply(&mut case, CaseAction::TimerFired(timer), t(15))
+            .unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Completed);
+    }
+
+    #[test]
+    fn case_suspension_disarms_timers_and_resume_restarts_the_duration() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["timer_t"], false),
+                timer_listener("timer_t", "PT30M"),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        let timer = id_of(&case, "timer_t");
+        assert_eq!(engine.timer_deadlines(&case), vec![(timer.clone(), t(30))]);
+
+        // Suspension suspends the listener: nothing is armed while the case
+        // is Suspended, and plan item work (timer fires included) is
+        // rejected.
+        engine
+            .apply(&mut case, CaseAction::SuspendCase, t(10))
+            .unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Suspended);
+        assert!(engine.timer_deadlines(&case).is_empty());
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(timer.clone()), t(31))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::CaseNotActive(CaseState::Suspended)
+        ));
+
+        // Resuming at t(12) re-arms the listener from scratch: the full
+        // duration restarts (documented M2c rule — the spec is silent on
+        // timers across suspension), so the deadline moves to t(42).
+        engine
+            .apply(&mut case, CaseAction::ResumeCase, t(12))
+            .unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Available);
+        assert_eq!(engine.timer_deadlines(&case), vec![(timer.clone(), t(42))]);
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(timer.clone()), t(40))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotDue { .. })
+        ));
+        engine
+            .apply(&mut case, CaseAction::TimerFired(timer), t(42))
+            .unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Completed);
+    }
+
+    #[test]
+    fn terminating_a_timer_listener_disarms_it() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["timer_t"], false),
+                timer_listener("timer_t", "PT30M"),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Terminate(id_of(c, "timer_t")),
+            t(5),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Terminated);
+        assert!(engine.timer_deadlines(&case).is_empty());
+        let timer = id_of(&case, "timer_t");
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(timer), after(60))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotArmed { .. })
+        ));
+    }
+
+    #[test]
+    fn user_events_and_timer_fires_respect_the_listener_kind() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["user_l", "timer_t", "milestone_m"], false),
+                user_listener("user_l"),
+                timer_listener("timer_t", "PT1H"),
+                milestone("milestone_m", &[criterion("crit_m", "sentry_go")]),
+            ],
+            vec![sentry(
+                "sentry_go",
+                vec![on_item("user_l", PlanItemTransition::Occur)],
+                None,
+            )],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+
+        // A user event cannot be raised on a timer listener (only its own
+        // elapse fires it) or on a milestone (its entry criteria fire it).
+        let timer_t = id_of(&case, "timer_t");
+        let milestone_m = id_of(&case, "milestone_m");
+        let error = engine
+            .apply(&mut case, CaseAction::UserEvent(timer_t.clone()), t(1))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::UserEventOnNonUserListener { ref instance_id }
+                if instance_id == &timer_t.to_string()
+        ));
+        let error = engine
+            .apply(&mut case, CaseAction::UserEvent(milestone_m.clone()), t(1))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::UserEventOnNonUserListener { .. }
+        ));
+
+        // A timer fire cannot target a User listener, an unknown instance,
+        // or a milestone.
+        let user_l = id_of(&case, "user_l");
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(user_l), after(60))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotTimerListener { .. })
+        ));
+        let error = engine
+            .apply(&mut case, CaseAction::TimerFired(milestone_m), after(60))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Timer(TimerError::NotTimerListener { .. })
+        ));
+        let error = engine
+            .apply(
+                &mut case,
+                CaseAction::TimerFired(PlanItemInstanceId::new("ghost")),
+                after(60),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Transition(TransitionError::UnknownInstance { ref id }) if id == "ghost"
+        ));
+
+        // The right action on the right kind works: user event on the User
+        // listener (its occurrence fires the milestone's entry criterion),
+        // timer fire on the timer listener.
+        let events = act(
+            &engine,
+            &mut case,
+            |c| CaseAction::UserEvent(id_of(c, "user_l")),
+            t(2),
+        )
+        .unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            CaseEvent::PlanItemOccurred { definition, .. } if *definition == pid("user_l"))));
+        assert_eq!(state_of(&case, "user_l"), PlanItemState::Completed);
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Completed);
+        engine
+            .apply(&mut case, CaseAction::TimerFired(timer_t), after(60))
+            .unwrap();
+        assert_eq!(state_of(&case, "timer_t"), PlanItemState::Completed);
+    }
+
+    #[test]
+    fn engine_construction_parses_timer_durations_and_rejects_bad_ones() {
+        let error = CaseEngine::new(definition(
+            false,
+            vec![root(&["timer_t"], false), timer_listener("timer_t", "PT1Y")],
+            vec![],
+            vec![],
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::TimerDuration { ref plan_item_id, .. } if plan_item_id == "timer_t"
+        ));
+        for bad in ["P1M", "garbage", "PT", "P", "PT0.0000001S"] {
+            let error = CaseEngine::new(definition(
+                false,
+                vec![root(&["timer_t"], false), timer_listener("timer_t", bad)],
+                vec![],
+                vec![],
+            ))
+            .unwrap_err();
+            assert!(matches!(error, EngineError::TimerDuration { .. }), "{bad}");
+        }
+        assert!(
+            CaseEngine::new(definition(
+                false,
+                vec![
+                    root(&["timer_t"], false),
+                    timer_listener("timer_t", "P1DT12H"),
+                ],
+                vec![],
+                vec![],
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn timer_listener_without_a_duration_fails_validation() {
+        let mut def = definition(
+            false,
+            vec![root(&["timer_t"], false), user_listener("timer_t")],
+            vec![],
+            vec![],
+        );
+        def.plan_model.plan_items.insert(
+            pid("timer_t"),
+            PlanItemDefinition {
+                id: pid("timer_t"),
+                name: "timer_t".to_owned(),
+                kind: PlanItemKind::EventListener(EventListenerDefinition::Timer {
+                    duration_iso: None,
+                }),
+                entry_criteria: Vec::new(),
+                exit_criteria: Vec::new(),
+                control: None,
+            },
+        );
+        let error = CaseEngine::new(def).unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Definition(cmmn_core::definition::DefinitionError::TimerDurationMissing {
+                ref plan_item_id
+            }) if plan_item_id == "timer_t"
+        ));
     }
 
     #[test]

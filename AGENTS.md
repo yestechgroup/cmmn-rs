@@ -29,6 +29,8 @@ Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatti
 - ManualActivationRule FALSE means **auto-`start`** (entry fires → Available → Active, Table 8.8), NOT "item stays Available" — a natural but wrong reading; only a *not-yet-fired* criterion leaves an item Available for a human `enable`.
 - Repetition on `complete`/`terminate` applies only to Stage/Task **without entry criteria** (Table 8.8); `exit` never repeats, and entry-criterion-driven repetition (§8.6.4 first path, incl. milestones) is deferred — see DESIGN.md "Behavior rules".
 - Entry/exit criteria are `Criterion` elements that *reference* sentries; sentries live flat in `CasePlanModel`.
+- Event listeners are **criterion-free by spec** (Table 5.24: no entry *or* exit criteria on EventListener plan items; no exit criteria on milestones) — validation rejects them. A timer's clock therefore cannot be gated by entry criteria; the spec's hook is `timerStart` (deferred).
+- Timers are **caller-driven**: no engine-side scheduling, no timer state — `CaseEngine::timer_deadlines`/`due_timers` derive absolute deadlines from definition + instance state + history, and `CaseAction::TimerFired` validates (active case, Timer def, armed, `at ≥ deadline`) before dispatching plain `occur`. Arming rule: instance `Available` + all ancestors `Active`; anchor = max(instance `created_at`/last `PlanItemResumed`, ancestors' `started_at`); suspension disarms and a `resume` restarts the full duration (spec-silent; our documented rule). `UserEvent` works only on `User` listeners. No `CaseEvent::TimerFired` exists — an expired timer is a `PlanItemOccurred` like any occurrence.
 
 State changes must go through guarded `transition()` methods (state fields are private); never mutate states directly. Propagation/cascade semantics follow spec Table 8.9 and are implemented in `CaseInstance::dispatch_plan_item_event`.
 
@@ -45,7 +47,7 @@ State changes must go through guarded `transition()` methods (state fields are p
 
 ## Scope discipline (M2)
 
-Deferred features are listed at the bottom of DESIGN.md (discretionary stages, planning into non-Active contexts, timers, parameter mapping, DMN tasks, XML import, CLI, persistence). Check there before inventing fields.
+Deferred features are listed at the bottom of DESIGN.md (discretionary stages, planning into non-Active contexts, timer start triggers, parameter mapping, DMN tasks, XML import, CLI, persistence). Check there before inventing fields.
 
 Planning-specific traps:
 

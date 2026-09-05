@@ -72,54 +72,53 @@ impl CaseInstance {
         }
 
         let root_definition = &definition.plan_model.id;
-        let root_item = definition
-            .plan_model
-            .plan_items
-            .get(root_definition)
-            .expect("validated: the case plan root exists and is a stage");
         let mut plan_items: IndexMap<PlanItemInstanceId, PlanItemInstance> = IndexMap::new();
-        let root_id = PlanItemInstanceId::new(new_uuid());
-        plan_items.insert(
-            root_id.clone(),
-            PlanItemInstance::new_active(
-                root_id.clone(),
-                root_definition.clone(),
-                kind_class(&root_item.kind),
-                at,
-            ),
-        );
-        // Depth-first walk of the containment tree: every child definition of
-        // an instantiated stage is instantiated as `Available` under it.
-        let mut to_visit: Vec<(PlanItemDefinitionId, PlanItemInstanceId)> =
-            vec![(root_definition.clone(), root_id.clone())];
-        while let Some((definition_id, parent_instance)) = to_visit.pop() {
+        // Depth-first walk of the containment tree. A validated definition
+        // always contains the root and every referenced child; entries that
+        // are somehow missing simply yield no instance.
+        let mut to_visit: Vec<(PlanItemDefinitionId, Option<PlanItemInstanceId>)> =
+            vec![(root_definition.clone(), None)];
+        while let Some((definition_id, parent)) = to_visit.pop() {
             let Some(item) = definition.plan_model.plan_items.get(&definition_id) else {
                 continue;
             };
-            if let PlanItemKind::Stage(stage) = &item.kind {
-                for child in stage.children.iter().rev() {
-                    // A validated definition guarantees every child resolves;
-                    // unvalidated input simply yields no instance for it.
-                    let Some(child_kind) = definition
-                        .plan_model
-                        .plan_items
-                        .get(child)
-                        .map(|child_item| kind_class(&child_item.kind))
-                    else {
-                        continue;
-                    };
-                    let child_id = PlanItemInstanceId::new(new_uuid());
+            match parent {
+                // The root case plan is created directly in `Active` (§8.4.1,
+                // Table 8.6 `create`); re-visit it below to walk its children.
+                None => {
+                    let root_id = PlanItemInstanceId::new(new_uuid());
                     plan_items.insert(
-                        child_id.clone(),
-                        PlanItemInstance::new(
-                            child_id.clone(),
-                            child.clone(),
-                            Some(parent_instance.clone()),
-                            child_kind,
+                        root_id.clone(),
+                        PlanItemInstance::new_active(
+                            root_id.clone(),
+                            definition_id.clone(),
+                            kind_class(&item.kind),
                             at,
                         ),
                     );
-                    to_visit.push((child.clone(), child_id));
+                    to_visit.push((definition_id.clone(), Some(root_id)));
+                }
+                Some(parent) => {
+                    if let PlanItemKind::Stage(stage) = &item.kind {
+                        for child in stage.children.iter().rev() {
+                            let Some(child_item) = definition.plan_model.plan_items.get(child)
+                            else {
+                                continue;
+                            };
+                            let child_id = PlanItemInstanceId::new(new_uuid());
+                            plan_items.insert(
+                                child_id.clone(),
+                                PlanItemInstance::new(
+                                    child_id.clone(),
+                                    child.clone(),
+                                    Some(parent.clone()),
+                                    kind_class(&child_item.kind),
+                                    at,
+                                ),
+                            );
+                            to_visit.push((child.clone(), Some(child_id)));
+                        }
+                    }
                 }
             }
         }

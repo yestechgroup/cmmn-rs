@@ -48,6 +48,14 @@ pub enum CaseAction {
     /// Raise the listened-for event on a `User` event listener instance
     /// (`occur`: `Available` → `Completed`).
     UserEvent(PlanItemInstanceId),
+    /// A timer event listener's duration has elapsed (`occur`: `Available` →
+    /// `Completed`).
+    ///
+    /// Timers are caller-driven: an external scheduler polls
+    /// [`crate::CaseEngine::due_timers`] and injects this action once the
+    /// deadline has passed. The engine validates the instance against its
+    /// derived deadline and rejects premature fires.
+    TimerFired(PlanItemInstanceId),
     /// Case-level `suspend`: `Active` → `Suspended`, cascading down.
     SuspendCase,
     /// Case-level `resume`: `Suspended` → `Active`, restoring children.

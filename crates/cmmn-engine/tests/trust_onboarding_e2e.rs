@@ -435,3 +435,97 @@ fn error_paths_unknown_instances_and_inactive_case() {
         EngineError::CaseNotActive(CaseState::Terminated)
     ));
 }
+
+#[test]
+fn verification_timeout_timer_exits_an_active_verify_task() {
+    let engine = engine();
+    let mut tick = 0u32;
+    let (mut case, _) = engine
+        .start(CaseId::new("trust_case_timeout"), stamp(&mut tick))
+        .unwrap();
+
+    // The timer listener is a child of the `verify` stage: per the M2c
+    // arming rule (DESIGN.md) its clock starts when the stage becomes
+    // Active, so it is not armed while `verify` is dormant.
+    assert_eq!(
+        state_of(&case, "verification_timeout"),
+        PlanItemState::Available
+    );
+    assert!(engine.timer_deadlines(&case).is_empty());
+
+    // Start the verify stage; the PT72H timeout clock starts now.
+    let verify_at = stamp(&mut tick);
+    let verify = id_of(&case, "verify");
+    engine
+        .apply(&mut case, CaseAction::Start(verify), verify_at)
+        .unwrap();
+    assert_eq!(state_of(&case, "verify"), PlanItemState::Active);
+    let timeout = id_of(&case, "verification_timeout");
+    let deadline = verify_at + chrono::Duration::hours(72);
+    assert_eq!(
+        engine.timer_deadlines(&case),
+        vec![(timeout.clone(), deadline)]
+    );
+    assert!(
+        engine
+            .due_timers(&case, deadline - chrono::Duration::hours(1))
+            .is_empty()
+    );
+    assert_eq!(engine.due_timers(&case, deadline).len(), 1);
+
+    // Start an identity verification task so the exit criterion is armed.
+    let verify_identity = id_of(&case, "verify_identity");
+    engine
+        .apply(
+            &mut case,
+            CaseAction::Start(verify_identity),
+            stamp(&mut tick),
+        )
+        .unwrap();
+    assert_eq!(state_of(&case, "verify_identity"), PlanItemState::Active);
+
+    // Firing before the deadline is rejected by the caller-driven engine.
+    let error = engine
+        .apply(
+            &mut case,
+            CaseAction::TimerFired(timeout.clone()),
+            deadline - chrono::Duration::hours(1),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        EngineError::Timer(cmmn_engine::error::TimerError::NotDue { .. })
+    ));
+
+    // At the deadline the timer elapses: the timeout listener completes and
+    // its occurrence exits the active verify task via the
+    // `sentry_verification_timed_out` exit criterion.
+    let events = engine
+        .apply(&mut case, CaseAction::TimerFired(timeout), deadline)
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(event,
+        CaseEvent::PlanItemOccurred { definition, .. }
+            if *definition == def("verification_timeout"))));
+    assert!(satisfied(
+        &events,
+        "sentry_verification_timed_out",
+        "verify_identity"
+    ));
+    assert!(events.iter().any(|event| matches!(event,
+        CaseEvent::PlanItemTerminated { definition, .. }
+            if *definition == def("verify_identity"))));
+    assert_eq!(
+        state_of(&case, "verification_timeout"),
+        PlanItemState::Completed
+    );
+    assert_eq!(
+        state_of(&case, "verify_identity"),
+        PlanItemState::Terminated
+    );
+    // The remaining work of the stage is untouched.
+    assert_eq!(state_of(&case, "check_documents"), PlanItemState::Enabled);
+    assert_eq!(state_of(&case, "verify"), PlanItemState::Active);
+    assert_eq!(case.state(), CaseState::Active);
+    // The completed listener is no longer armed.
+    assert!(engine.timer_deadlines(&case).is_empty());
+}

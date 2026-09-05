@@ -82,8 +82,23 @@ Available → Completed). Milestones:
 
 Same four states as Milestone: `Available`, `Suspended`, `Completed`, `Terminated`.
 `Completed` = the event was triggered and consumed. EventListeners MUST NOT have entry
-criteria (Table 5.24); `occur` is how TimerEventListeners (time elapses) and
+or exit criteria (Table 5.24); `occur` is how TimerEventListeners (time elapses) and
 UserEventListeners (case worker raises the event) fire (§5.4.2).
+
+**TimerEventListener model (§5.4.2.1, Tables 5.19–5.21; XSD `tTimerEventListener`):
+VERIFIED.** The XSD/class model carry exactly two timer-specific attributes:
+`timerExpression : Expression[0..1]` ("MUST evaluate to an ISO-8601 conforming
+representation for date and time, duration, or interval") and `timerStart :
+StartTrigger[0..1]`, where `StartTrigger` abstracts `CaseFileItemStartTrigger`
+(Table 5.20: a `CaseFileItemTransition` on a CaseFileItem) and
+`PlanItemStartTrigger` (Table 5.21: a `PlanItemTransition` on a PlanItem). There is
+**no `timerType`/`TimerEventDefinition`/`timerTrigger`/`timerExpired` vocabulary in
+CMMN 1.1** — those are BPMN 2.0 concepts; in CMMN an elapsed timer is simply the
+listener's `occur` transition (Table 8.11). There is likewise **no timer on-part
+type**: the only `OnPart` subclasses are `CaseFileItemOnPart` and `PlanItemOnPart`
+(§5.4.6), so sentries observe a timer elapse through the listener plan item's
+`occur`. Repetition for TimerEventListeners exists only via repeating intervals in
+the expression ("R<n>/", §5.4.11.3) — deferred (DESIGN.md).
 
 ### 1.6 DiscretionaryPlanItem (brief; §5.4.9.2, §8.7)
 
@@ -438,6 +453,24 @@ Additional engine-design notes from the verified text:
    research); sentry semantics were instead verified from the spec text itself and
    cross-read against Camunda's "Entry and Exit Criteria" / "Sentries" reference pages'
    lifecycle content.
+7. **Timer arming anchor.** Table 8.11 creates an EventListener instance when the
+   enclosing Stage becomes `Active`. This engine instantiates the whole containment
+   tree at case start (DESIGN.md), so a Timer listener is treated as *armed* only
+   while its instance is `Available` **and** every ancestor stage instance is
+   `Active`; its clock starts at the later of the instance's own most recent entry
+   into `Available` (`created_at`, or the last `PlanItemResumed` history timestamp)
+   and the ancestors' `started_at`. **Rule documented in DESIGN.md; derived from the
+   spec's create row.**
+8. **Timers across suspension.** The spec has no provision for what suspension does
+   to a timer that is "waiting for the event to occur" (Table 8.10). Engine rule
+   (documented in DESIGN.md): a `Suspended` listener is not armed, and every
+   `resume`/`parentResume` back into `Available` restarts the **full duration** —
+   no countdown is carried across suspensions, keeping deadlines replayable.
+   **UNVERIFIED (spec-silent); our documented rule.**
+9. **Timer fire timestamp.** `CaseAction::TimerFired` validates `at ≥ derived
+   deadline`; a fire injected with an `at` before the deadline is rejected
+   (`TimerError::NotDue`). Timers fire at the caller's `at`, not at a wall-clock
+   the engine tracks. **Caller-driven engine design (DESIGN.md); spec-silent.**
 
 ---
 

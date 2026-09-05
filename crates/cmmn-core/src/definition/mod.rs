@@ -122,6 +122,31 @@ pub enum DefinitionError {
         /// or `repetition_rule`).
         rule: &'static str,
     },
+    /// A plan item carries entry/exit criteria that the spec forbids for its
+    /// definition kind (Table 5.24: a plan item defined by an EventListener
+    /// must not have entry or exit criteria; one defined by a Milestone must
+    /// not have exit criteria).
+    #[error(
+        "plan item `{plan_item_id}` is defined by a {plan_item_kind} and must not have {criterion_kind} criteria (Table 5.24)"
+    )]
+    ForbiddenCriteria {
+        /// The plan item holding the forbidden criteria.
+        plan_item_id: String,
+        /// Whether the forbidden criteria are `entry` or `exit` criteria.
+        criterion_kind: &'static str,
+        /// The definition kind: `event listener` or `milestone`.
+        plan_item_kind: &'static str,
+    },
+    /// A timer event listener carries no ISO-8601 duration. (Spec Table 5.19
+    /// leaves `timerExpression` optional; the M2c model requires a literal
+    /// duration — see DESIGN.md "Timer event listeners".)
+    #[error(
+        "timer event listener `{plan_item_id}` must carry an ISO-8601 duration (`duration_iso`)"
+    )]
+    TimerDurationMissing {
+        /// The timer event listener plan item without a duration.
+        plan_item_id: String,
+    },
     /// A plan item has a repetition rule but its entry criteria all reference
     /// sentries without on-parts (Table 5.51: a repeated plan item MUST have
     /// either an entry criterion referring to a sentry with at least one
