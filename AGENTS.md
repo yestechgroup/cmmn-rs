@@ -1,0 +1,46 @@
+# AGENTS.md
+
+Rust workspace (edition 2024), CMMN 1.1 case engine. Three crates: `cmmn-core` (metamodel, runtime, state machines, FEEL), `cmmn-json` (serde boundary), `cmmn-engine` (event-driven engine). Dependency direction: `cmmn-json → cmmn-core ← cmmn-engine`; `cmmn-engine` dev-depends on `cmmn-json` for tests.
+
+## Commands
+
+```sh
+cargo test --workspace                          # full suite (~126 tests, fast, no services)
+cargo test -p cmmn-engine                       # one crate (unit + E2E)
+cargo test -p cmmn-engine --test trust_onboarding_e2e   # the E2E scenario only
+cargo clippy --workspace --all-targets && cargo fmt --check
+```
+
+Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatting.
+
+## Conventions that differ from defaults
+
+- Library code must not use `unwrap()`/`expect()` — workspace clippy warns on them. Tests are exempt (idiomatic unwraps there).
+- All public types derive `Debug, Clone, Serialize, Deserialize`; IDs are serde-transparent newtypes via `define_id!` in `cmmn_core::ids`. Add new IDs there, not ad hoc.
+- Errors are per-module `thiserror` enums (`DefinitionError`, `ExpressionError`, `TransitionError`, `EngineError`, `JsonError`).
+
+## CMMN semantics: trust docs/spec-notes.md, not memory
+
+`docs/spec-notes.md` was verified against the OMG CMMN 1.1 spec PDF (formal/2016-06-01) + official XSD + Camunda/Flowable cross-checks. It is authoritative. Known traps where intuition or GitHub issue #1 is wrong:
+
+- `ParentTerminate`/`ParentComplete` do not exist (XSD has 17 `PlanItemTransition` values; parent termination arrives as `exit`/`terminate`).
+- Milestone states: Available/Suspended/Completed/Terminated only — no InProgress.
+- `suspend` is legal from Active only; ManualActivationRule defaults to TRUE (entry criteria enable tasks, humans start them).
+- Entry/exit criteria are `Criterion` elements that *reference* sentries; sentries live flat in `CasePlanModel`.
+
+State changes must go through guarded `transition()` methods (state fields are private); never mutate states directly. Propagation/cascade semantics follow spec Table 8.9 and are implemented in `CaseInstance::dispatch_plan_item_event`.
+
+## Serialization gotchas
+
+- Expression ASTs are `#[serde(skip)]`. Deserializing with plain serde yields expressions without ASTs — use `cmmn_json::deserialize_case_definition` (parse + validate + rehydrate), or call `rehydrate_case_definition`.
+- `serde_json` lacks `preserve_order`, so `to_value` alphabetically sorts map keys (IndexMap order lost). String paths (`to_string_pretty`) preserve order. `crates/cmmn-json/fixtures/trust-onboarding.case.json` is byte-exact-test-verified — regenerate it via `to_string_pretty` if definition types change, don't hand-edit blindly.
+- dsntk FEEL quirk: the lexer decides dotted-path vs. name at parse time from the scope, so evaluation re-parses the source against the runtime scope; the eagerly parsed AST is load-time validation only. FEEL scope keys = case file item id AND name (both).
+- Runtime case file items start empty: `CaseFileCreate` must precede `CaseFileUpdate` for an item.
+
+## Engine design invariant
+
+`CaseEngine` is stateless w.r.t. instances: sentry on-part accumulation and one-shot consumption are derived by replaying `case.history()`. Consequence: `SentrySatisfied` events MUST be recorded in history or replay breaks. Don't add engine-side mutable state without a persistence story.
+
+## Scope discipline (M1)
+
+Deferred features are listed at the bottom of DESIGN.md (discretionary planning, repetition/required/manual-activation rules, timers, parameter mapping, DMN tasks, XML import, CLI, persistence). Check there before inventing fields — some struct fields are deliberately reserved-but-unimplemented.
