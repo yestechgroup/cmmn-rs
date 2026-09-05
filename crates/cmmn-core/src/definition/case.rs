@@ -10,7 +10,7 @@ use crate::definition::plan_item::PlanItemKind;
 use crate::definition::planning::{PlanningTable, PlanningTableContext};
 use crate::definition::role::Role;
 use crate::definition::sentry::OnPart;
-use crate::definition::task::{TaskDefinition, TaskType};
+use crate::definition::task::{MappingDirection, TaskCompositionKind, TaskDefinition, TaskType};
 use crate::ids::{
     ApplicabilityRuleId, CaseDefinitionId, CaseFileItemId, PlanItemDefinitionId, PlanningTableId,
     RoleId,
@@ -38,8 +38,9 @@ impl CaseDefinition {
     /// stage and case file hierarchies, criterion/sentry references, sentry
     /// on-part references, task role references, rule applicability
     /// (Table 5.51/5.55), per-kind criteria restrictions and timer
-    /// constraints (Table 5.24/§5.4.2.1), and planning table / discretionary
-    /// item structure (§5.4.9).
+    /// constraints (Table 5.24/§5.4.2.1), planning table / discretionary
+    /// item structure (§5.4.9), and task composition payloads
+    /// (§5.4.10.5–7).
     pub fn validate(&self) -> Result<(), DefinitionError> {
         self.validate_plan()?;
         self.validate_sentries()?;
@@ -48,6 +49,7 @@ impl CaseDefinition {
         self.validate_rules()?;
         self.validate_kind_constraints()?;
         self.validate_planning()?;
+        self.validate_composition_tasks()?;
         Ok(())
     }
 
@@ -305,6 +307,68 @@ impl CaseDefinition {
         Ok(())
     }
 
+    /// Validates the composition payloads of Process/Case/Decision tasks
+    /// (M2d; §5.4.10.5–7): only external tasks carry one and its kind agrees
+    /// with the task's `task_type`, mapping case file item references
+    /// resolve in the case file model, and non-blocking tasks carry no
+    /// output mappings (Table 5.39: a non-blocking task MUST NOT have
+    /// outputs).
+    fn validate_composition_tasks(&self) -> Result<(), DefinitionError> {
+        for (item_id, item) in &self.plan_model.plan_items {
+            let PlanItemKind::Task(task) = &item.kind else {
+                continue;
+            };
+            let expected = match task.task_type {
+                TaskType::Process => Some(TaskCompositionKind::Process),
+                TaskType::CaseTask => Some(TaskCompositionKind::Case),
+                TaskType::Decision => Some(TaskCompositionKind::Decision),
+                TaskType::User | TaskType::Empty => None,
+            };
+            let Some(expected) = expected else {
+                if task.composition.is_some() {
+                    return Err(DefinitionError::UnexpectedComposition {
+                        plan_item_id: item_id.to_string(),
+                        task_type: format!("{:?}", task.task_type),
+                    });
+                }
+                continue;
+            };
+            let Some(composition) = &task.composition else {
+                return Err(DefinitionError::MissingComposition {
+                    plan_item_id: item_id.to_string(),
+                    task_type: format!("{:?}", task.task_type),
+                });
+            };
+            if composition.kind() != expected {
+                return Err(DefinitionError::CompositionKindMismatch {
+                    plan_item_id: item_id.to_string(),
+                    task_type: format!("{:?}", task.task_type),
+                    composition_kind: format!("{:?}", composition.kind()),
+                });
+            }
+            for mapping in composition.mappings() {
+                if !self
+                    .case_file_model
+                    .items
+                    .contains_key(&mapping.case_file_item)
+                {
+                    return Err(DefinitionError::UnknownMappingCaseFileItem {
+                        plan_item_id: item_id.to_string(),
+                        parameter: mapping.parameter.clone(),
+                        case_file_item_id: mapping.case_file_item.to_string(),
+                    });
+                }
+                if !composition.is_blocking() && mapping.direction == MappingDirection::Output {
+                    return Err(DefinitionError::NonBlockingTaskHasOutputMapping {
+                        plan_item_id: item_id.to_string(),
+                        parameter: mapping.parameter.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validates the planning model (§5.4.9): planning table contexts
     /// reference existing stage/user-task definitions of the right kind,
     /// table items resolve to existing discretionary items, discretionary
@@ -476,6 +540,7 @@ pub(crate) mod test_support {
                 task_type: TaskType::User,
                 required_role: None,
                 planning_mode: PlanningMode::None,
+                composition: None,
             }),
             entry_criteria: Vec::new(),
             exit_criteria: Vec::new(),
@@ -594,6 +659,10 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::definition::sentry::{CaseFileItemTransition, PlanItemTransition, Sentry};
+    use crate::definition::task::{
+        CaseTaskDefinition, DecisionTaskDefinition, MappingDirection, ParameterMapping,
+        PlanningMode, ProcessTaskDefinition, TaskComposition, TaskType,
+    };
     use crate::definition::{
         CaseFileItemDefinition, EventListenerDefinition, Multiplicity, PlanItemControl,
         PlanItemDefinition, Rule,
@@ -1047,6 +1116,190 @@ mod tests {
         case.plan_model.plan_items.insert(timer.id.clone(), timer);
         let user = listener_item("listener_1", EventListenerDefinition::User);
         case.plan_model.plan_items.insert(user.id.clone(), user);
+        assert_eq!(case.validate(), Ok(()));
+    }
+
+    fn composition_task(
+        id: &str,
+        task_type: TaskType,
+        composition: Option<TaskComposition>,
+    ) -> PlanItemDefinition {
+        PlanItemDefinition {
+            id: PlanItemDefinitionId::new(id),
+            name: id.to_owned(),
+            kind: PlanItemKind::Task(TaskDefinition {
+                task_type,
+                required_role: None,
+                planning_mode: PlanningMode::None,
+                composition,
+            }),
+            entry_criteria: Vec::new(),
+            exit_criteria: Vec::new(),
+            control: None,
+        }
+    }
+
+    fn mapping(
+        direction: MappingDirection,
+        parameter: &str,
+        case_file_item: &str,
+    ) -> ParameterMapping {
+        ParameterMapping {
+            direction,
+            parameter: parameter.to_owned(),
+            case_file_item: CaseFileItemId::new(case_file_item),
+            transformation: None,
+        }
+    }
+
+    #[test]
+    fn external_tasks_require_a_composition_of_the_matching_kind() {
+        // Missing composition payload on an external task type.
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("pt_1"),
+            composition_task("pt_1", TaskType::Process, None),
+        );
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::MissingComposition {
+                plan_item_id: "pt_1".to_owned(),
+                task_type: "Process".to_owned(),
+            })
+        );
+
+        // A User task must not carry a composition payload.
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("ut_1"),
+            composition_task(
+                "ut_1",
+                TaskType::User,
+                Some(TaskComposition::Process(ProcessTaskDefinition {
+                    process_ref: None,
+                    is_blocking: true,
+                    mappings: Vec::new(),
+                })),
+            ),
+        );
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::UnexpectedComposition {
+                plan_item_id: "ut_1".to_owned(),
+                task_type: "User".to_owned(),
+            })
+        );
+
+        // A Decision task carrying a Case composition payload.
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("dt_1"),
+            composition_task(
+                "dt_1",
+                TaskType::Decision,
+                Some(TaskComposition::Case(CaseTaskDefinition {
+                    case_ref: None,
+                    is_blocking: true,
+                    mappings: Vec::new(),
+                })),
+            ),
+        );
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::CompositionKindMismatch {
+                plan_item_id: "dt_1".to_owned(),
+                task_type: "Decision".to_owned(),
+                composition_kind: "Case".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn mapping_case_file_item_references_must_resolve() {
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("ct_1"),
+            composition_task(
+                "ct_1",
+                TaskType::CaseTask,
+                Some(TaskComposition::Case(CaseTaskDefinition {
+                    case_ref: Some("child_case".to_owned()),
+                    is_blocking: true,
+                    mappings: vec![mapping(MappingDirection::Input, "doc", "ghost_cfi")],
+                })),
+            ),
+        );
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::UnknownMappingCaseFileItem {
+                plan_item_id: "ct_1".to_owned(),
+                parameter: "doc".to_owned(),
+                case_file_item_id: "ghost_cfi".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn non_blocking_tasks_reject_output_mappings() {
+        // Table 5.39: a non-blocking task MUST NOT have outputs.
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("pt_1"),
+            composition_task(
+                "pt_1",
+                TaskType::Process,
+                Some(TaskComposition::Process(ProcessTaskDefinition {
+                    process_ref: Some("p1".to_owned()),
+                    is_blocking: false,
+                    mappings: vec![mapping(MappingDirection::Output, "result", "cfi_1")],
+                })),
+            ),
+        );
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::NonBlockingTaskHasOutputMapping {
+                plan_item_id: "pt_1".to_owned(),
+                parameter: "result".to_owned(),
+            })
+        );
+
+        // Input mappings are fine on non-blocking tasks...
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("pt_1"),
+            composition_task(
+                "pt_1",
+                TaskType::Process,
+                Some(TaskComposition::Process(ProcessTaskDefinition {
+                    process_ref: Some("p1".to_owned()),
+                    is_blocking: false,
+                    mappings: vec![mapping(MappingDirection::Input, "doc", "cfi_1")],
+                })),
+            ),
+        );
+        assert_eq!(case.validate(), Ok(()));
+    }
+
+    #[test]
+    fn valid_composed_tasks_validate() {
+        // A blocking Decision task with input and output mappings whose
+        // references resolve (output mappings need a blocking task).
+        let mut case = good_case();
+        case.plan_model.plan_items.insert(
+            PlanItemDefinitionId::new("dt_1"),
+            composition_task(
+                "dt_1",
+                TaskType::Decision,
+                Some(TaskComposition::Decision(DecisionTaskDefinition {
+                    decision_ref: Some("eligibility".to_owned()),
+                    is_blocking: true,
+                    mappings: vec![
+                        mapping(MappingDirection::Input, "doc", "cfi_1"),
+                        mapping(MappingDirection::Output, "verdict", "cfi_1"),
+                    ],
+                })),
+            ),
+        );
         assert_eq!(case.validate(), Ok(()));
     }
 

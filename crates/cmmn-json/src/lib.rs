@@ -70,16 +70,18 @@ pub fn parse_case_definition(json: &str) -> Result<CaseDefinition, JsonError> {
 }
 
 /// Restores the in-memory FEEL ASTs of every sentry if-part, plan item rule
-/// condition, and applicability rule condition.
+/// condition, applicability rule condition, and parameter mapping
+/// transformation.
 ///
 /// Serialization skips the eagerly parsed AST of an
 /// [`Expression`](cmmn_core::expression::Expression), so a deserialized
-/// definition carries if-parts, rule conditions, and applicability rule
-/// conditions with no AST. This walks every sentry in the plan model, every
-/// rule in the plan items'
-/// [`PlanItemControl`](cmmn_core::definition::PlanItemControl)s, and every
-/// [`ApplicabilityRule`](cmmn_core::definition::ApplicabilityRule) condition,
-/// re-parsing each via
+/// definition carries if-parts, rule conditions, applicability rule
+/// conditions, and mapping transformations with no AST. This walks every
+/// sentry in the plan model, every rule in the plan items'
+/// [`PlanItemControl`](cmmn_core::definition::PlanItemControl)s, every
+/// [`ApplicabilityRule`](cmmn_core::definition::ApplicabilityRule)
+/// condition, and the parameter mapping transformations of Process/Case/
+/// Decision tasks (M2d), re-parsing each via
 /// [`Expression::parse`](cmmn_core::expression::Expression::parse) and
 /// failing on FEEL syntax errors. The case file model carries no expressions
 /// and needs no rehydration.
@@ -135,6 +137,28 @@ pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonErr
                 }
             })?;
         *condition = reparsed;
+    }
+    for item in def.plan_model.plan_items.values_mut() {
+        let cmmn_core::definition::PlanItemKind::Task(task) = &mut item.kind else {
+            continue;
+        };
+        let Some(composition) = &mut task.composition else {
+            continue;
+        };
+        for mapping in composition.mappings_mut() {
+            let Some(transformation) = &mut mapping.transformation else {
+                continue;
+            };
+            let reparsed =
+                Expression::parse(transformation.language, transformation.source.clone()).map_err(
+                    |source| JsonError::TransformationExpression {
+                        plan_item_id: item.id.to_string(),
+                        parameter: mapping.parameter.clone(),
+                        source,
+                    },
+                )?;
+            *transformation = reparsed;
+        }
     }
     Ok(())
 }
@@ -268,6 +292,7 @@ mod tests {
                     task_type: TaskType::User,
                     required_role: None,
                     planning_mode: PlanningMode::None,
+                    composition: None,
                 }),
                 entry_criteria: vec![Criterion {
                     id: cmmn_core::ids::CriterionId::new("crit_1"),

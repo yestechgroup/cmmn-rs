@@ -28,7 +28,10 @@ pub use crate::definition::planning::{
 pub use crate::definition::role::Role;
 pub use crate::definition::sentry::{CaseFileItemTransition, OnPart, PlanItemTransition, Sentry};
 pub use crate::definition::stage::StageDefinition;
-pub use crate::definition::task::{PlanningMode, TaskDefinition, TaskType};
+pub use crate::definition::task::{
+    CaseTaskDefinition, DecisionTaskDefinition, MappingDirection, ParameterMapping, PlanningMode,
+    ProcessTaskDefinition, TaskComposition, TaskCompositionKind, TaskDefinition, TaskType,
+};
 
 use thiserror::Error;
 
@@ -235,5 +238,62 @@ pub enum DefinitionError {
         owner_id: String,
         /// The missing role identifier.
         role_id: String,
+    },
+    /// An external task (Process/Case/Decision, §5.4.10.5–7) carries no
+    /// composition payload.
+    #[error(
+        "task `{plan_item_id}` has task_type `{task_type}` but carries no composition definition"
+    )]
+    MissingComposition {
+        /// The task plan item without a composition payload.
+        plan_item_id: String,
+        /// The external task type.
+        task_type: String,
+    },
+    /// A User/Empty task carries a composition payload.
+    #[error(
+        "task `{plan_item_id}` has task_type `{task_type}` but carries a composition definition"
+    )]
+    UnexpectedComposition {
+        /// The task plan item with an unexpected composition payload.
+        plan_item_id: String,
+        /// The non-external task type.
+        task_type: String,
+    },
+    /// The composition payload's kind disagrees with the task's `task_type`.
+    #[error(
+        "task `{plan_item_id}` has task_type `{task_type}` but its composition is a {composition_kind} task definition"
+    )]
+    CompositionKindMismatch {
+        /// The task plan item with the mismatched composition.
+        plan_item_id: String,
+        /// The task's own type.
+        task_type: String,
+        /// The kind of the composition payload.
+        composition_kind: String,
+    },
+    /// A parameter mapping references a case file item that does not exist
+    /// in the case file model.
+    #[error(
+        "parameter mapping `{parameter}` of task `{plan_item_id}` references unknown case file item `{case_file_item_id}`"
+    )]
+    UnknownMappingCaseFileItem {
+        /// The task holding the dangling mapping.
+        plan_item_id: String,
+        /// The mapping's parameter name.
+        parameter: String,
+        /// The missing case file item identifier.
+        case_file_item_id: String,
+    },
+    /// A non-blocking task carries an output mapping (Table 5.39: a
+    /// non-blocking task MUST NOT have outputs).
+    #[error(
+        "non-blocking task `{plan_item_id}` must not carry output mapping `{parameter}` (Table 5.39)"
+    )]
+    NonBlockingTaskHasOutputMapping {
+        /// The non-blocking task holding the output mapping.
+        plan_item_id: String,
+        /// The output mapping's parameter name.
+        parameter: String,
     },
 }

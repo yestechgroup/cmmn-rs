@@ -11,9 +11,13 @@
 pub mod action;
 pub mod engine;
 pub mod error;
+pub mod executor;
 mod run_state;
 mod scope;
 
 pub use crate::action::CaseAction;
 pub use crate::engine::{CaseEngine, PlanningOption};
 pub use crate::error::EngineError;
+pub use crate::executor::{
+    ParameterValue, TaskExecutionError, TaskExecutor, TaskRequest, TaskResult,
+};

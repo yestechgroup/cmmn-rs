@@ -7,7 +7,7 @@
 
 mod scope;
 
-pub use scope::feel_scope_from_json;
+pub use scope::{feel_scope_from_json, feel_value_to_json};
 
 use std::sync::Arc;
 
@@ -118,6 +118,20 @@ impl Expression {
                 result: other.to_string(),
             }),
         }
+    }
+
+    /// Evaluates this expression against `scope` and converts the result
+    /// into a JSON value (the inverse of `feel_scope_from_json`).
+    ///
+    /// Used by the engine for parameter-mapping transformation expressions
+    /// (M2d), whose results are written to the case file; FEEL values
+    /// without a JSON representation are rejected with
+    /// [`ExpressionError::DataConversion`].
+    pub fn evaluate_json(&self, scope: &FeelScope) -> Result<serde_json::Value, ExpressionError> {
+        let value = self.evaluate(scope)?;
+        feel_value_to_json(&value).map_err(|err| ExpressionError::DataConversion {
+            message: err.to_string(),
+        })
     }
 
     /// Evaluates this expression against `scope`.

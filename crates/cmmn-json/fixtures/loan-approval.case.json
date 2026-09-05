@@ -1,0 +1,139 @@
+{
+  "id": "loan_approval_v1",
+  "name": "Loan Approval",
+  "case_file_model": {
+    "items": {
+      "application": {
+        "id": "application",
+        "name": "Application",
+        "multiplicity": "One",
+        "children": [],
+        "properties": [
+          {
+            "name": "amount",
+            "type_name": "number"
+          }
+        ]
+      },
+      "approval": {
+        "id": "approval",
+        "name": "Approval",
+        "multiplicity": "ZeroOrOne",
+        "children": [],
+        "properties": [
+          {
+            "name": "verdict",
+            "type_name": "string"
+          },
+          {
+            "name": "confidence",
+            "type_name": "number"
+          }
+        ]
+      }
+    },
+    "children": [
+      "application",
+      "approval"
+    ]
+  },
+  "plan_model": {
+    "id": "loan_approval_plan",
+    "name": "Loan Approval Plan",
+    "plan_items": {
+      "loan_approval_plan": {
+        "id": "loan_approval_plan",
+        "name": "Loan Approval Plan",
+        "kind": {
+          "Stage": {
+            "children": [
+              "decide",
+              "decision_recorded"
+            ],
+            "auto_complete": true
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": [],
+        "control": null
+      },
+      "decide": {
+        "id": "decide",
+        "name": "Decide",
+        "kind": {
+          "Task": {
+            "task_type": "Decision",
+            "required_role": null,
+            "planning_mode": "None",
+            "composition": {
+              "Decision": {
+                "decision_ref": "eligibility_check",
+                "is_blocking": true,
+                "mappings": [
+                  {
+                    "direction": "Input",
+                    "parameter": "application",
+                    "case_file_item": "application",
+                    "transformation": null
+                  },
+                  {
+                    "direction": "Input",
+                    "parameter": "amount",
+                    "case_file_item": "application",
+                    "transformation": {
+                      "language": "Feel",
+                      "source": "value.amount"
+                    }
+                  },
+                  {
+                    "direction": "Output",
+                    "parameter": "result",
+                    "case_file_item": "approval",
+                    "transformation": null
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": [],
+        "control": null
+      },
+      "decision_recorded": {
+        "id": "decision_recorded",
+        "name": "Decision Recorded",
+        "kind": {
+          "Milestone": {}
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_decision_recorded",
+            "sentry_ref": "sentry_decision_completed"
+          }
+        ],
+        "exit_criteria": [],
+        "control": null
+      }
+    },
+    "sentries": {
+      "sentry_decision_completed": {
+        "id": "sentry_decision_completed",
+        "on_parts": [
+          {
+            "PlanItem": {
+              "source": "decide",
+              "event": "Complete"
+            }
+          }
+        ],
+        "if_part": null
+      }
+    },
+    "planning_tables": {},
+    "discretionary_items": {},
+    "applicability_rules": {},
+    "auto_complete": true
+  },
+  "roles": {}
+}

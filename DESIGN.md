@@ -201,14 +201,105 @@ accepts injected fires:
   restricted to **User** event listeners (`UserEventOnNonUserListener`);
   milestones fire only through their entry criteria.
 
+## Task composition (M2d, §5.4.10.5–7, Table 8.8 — blocking Process/Case/Decision tasks)
+
+ProcessTask, CaseTask, and DecisionTask invoke external behavior (a business
+process, another case, a DMN decision). The engine stays event-sourced and
+stateless, so the invocation itself is a **pluggable seam** whose *outcomes*
+enter the event stream; nothing is executed on replay.
+
+- **Model (cmmn-core).** `TaskDefinition` keeps its `task_type` tag and gains
+  one optional payload field, `composition: Option<TaskComposition>`, where
+  `TaskComposition::{Process, Case, Decision}` wraps `ProcessTaskDefinition` /
+  `CaseTaskDefinition` / `DecisionTaskDefinition` (XSD `tProcessTask` /
+  `tCaseTask` / `tDecisionTask`): the spec's `*Ref` (a plain string here —
+  a registry key the executor resolves; `*RefExpression` deferred), the
+  Task-base `isBlocking` (XSD default TRUE; Table 5.39), and
+  `mappings: Vec<ParameterMapping>`. The `composition` field is
+  `skip_serializing_if` absent on User/Empty tasks, so the M1 JSON shape
+  stays byte-stable (fixture untouched). Validation: composition kind must
+  agree with `task_type`; mapping `case_file_item`s must resolve; a
+  non-blocking task MUST NOT carry output mappings (Table 5.39).
+- **Parameter mapping (documented simplification of §5.4.10.2/5.4.10.3).**
+  The spec's `Parameter` indirection — a task's input/output
+  `CaseParameter`s (bound via `bindingRef` to case file items) mapped to the
+  invoked element's own parameters — is replaced by direct directional
+  bindings: `ParameterMapping { direction: Input|Output, parameter,
+  case_file_item, transformation }`. `parameter` is the invoked-side name
+  (executor-facing key); `case_file_item` is this case's bound item; an
+  optional FEEL `transformation` rewrites the transferred value (scope: the
+  value under its `parameter` name and under `value`; result converted back
+  to JSON). Rehydrated and eagerly parsed like sentry if-parts.
+- **Executor seam (cmmn-engine).** `trait TaskExecutor { fn execute(&self,
+  &TaskRequest) -> Result<TaskResult, TaskExecutionError> }`, registered per
+  `TaskCompositionKind` on the engine
+  (`CaseEngine::with_task_executor(kind, Arc<dyn TaskExecutor>)`). Executors
+  are a service seam, not engine state: they may be stateful, they are never
+  serialized, and — critically — replay never re-invokes them. `TaskRequest`
+  carries the case/task ids, kind, resolved `*Ref`, `is_blocking`, and the
+  input mappings read from the case file at activation; `TaskResult` carries
+  the output values and whether the invocation completed.
+- **Invocation model (statelessness-preserving).** The executor is invoked
+  *inside* `apply`/`start`, exactly once, at the moment a Process/Case/
+  Decision task instance becomes `Active` (`start`/`manualStart` — the only
+  first-activation transitions; a `resume` of an in-flight task must not
+  relaunch it). The quiescence loop's task-execution phase scans the events
+  of the current apply for `PlanItemStarted` on composed-task instances and
+  invokes once per instance per apply (a local set — no engine-side state).
+  Outcomes are recorded as ordinary history events:
+  - `Ok(completed = true)` — output mappings are written first (the bound
+    item is `create`d when still in Ø, `update`d otherwise — the case file
+    create-before-update rule), then the instance completes
+    (Table 8.8 `complete`). The completion/case-file events flow through the
+    normal sentry machinery, so downstream criteria fire within the same
+    apply. Executor-driven completions feed the repetition phase like
+    worker completions, so Table 8.8's repetition-without-entry-criteria
+    rule applies to composed tasks too.
+  - `Ok(completed = false)` — in-flight: the blocking instance stays
+    `Active`. M2d does not poll; the caller supervises the invocation
+    externally and eventually completes the instance via the ordinary
+    `CaseAction::Complete` (documented deferral of engine-supervised
+    in-flight execution).
+  - `Err` — the instance is **faulted** (`Active` → `Failed`, Table 8.8
+    `fault`: exception/software failure, never propagates), mirroring the
+    spec's fault-on-unresolvable-reference requirement (§5.4.10.5–7). The
+    apply succeeds and reports the `PlanItemFaulted` event.
+  - No executor registered for the kind → the apply fails with
+    `EngineError::UnsupportedTask` (never silently hangs). A failure raised
+    mid-quiescence can leave the events emitted up to that point recorded —
+    the engine's apply is not transactional around evaluation errors (as for
+    if-part errors).
+  - Because the execution phase runs *after* the auto-completion phases in
+    each loop pass, an executor completion is always followed by a fresh
+    sentry pass before the case can auto-complete (a milestone watching the
+    task fires before the case plan closes).
+- **CaseTask child cases.** A CaseTask references a case definition by
+  `case_ref` (a registry key). M2d does not run child cases inside the
+  engine: the executor is expected to stand in for the child-case lifecycle
+  (an app-provided factory that runs the referenced case to completion and
+  returns its outputs); cross-case event propagation and non-blocking
+  CaseTasks are deferred (see below). All three kinds share the exact same
+  seam, so a DecisionTask is executed by plugging a DMN evaluator (e.g.
+  dsntk) into the engine; cmmn-engine itself has no DMN dependency.
+- **Non-blocking tasks.** `is_blocking = false` is carried to the executor
+  (which may launch-and-return). Without output mappings the completed path
+  is identical to a blocking task's; a non-blocking task whose executor
+  reports not-completed has no M2d completion trigger and will stay `Active`
+  — treat non-blocking as "must complete in the invocation" for M2d.
+
 ## Deferred (M3+)
 
 - Discretionary stages, planning into non-Active contexts (incl.
   reactivation-driven planning at the case plan model), role enforcement
-- Parameter mapping / binding, process & case task implementations, decision tasks (DMN)
 - Timer start triggers (`timerStart`/`StartTrigger`, §5.4.2.1), ISO-8601
   date/interval timer expressions and `R<n>/` repeating-interval repetition,
   entry-criterion-driven / milestone repetition (see above)
+- Composition: engine-supervised in-flight executions (polling / completion
+  callbacks — the M2d executor contract is invoke-once-at-activation),
+  dynamic reference selection (`processRefExpression`/`caseRefExpression`/
+  `decisionRefExpression`), child-case lifecycle inside the engine incl.
+  cross-case parameter exchange and non-blocking CaseTasks, DMN evaluation
+  in-engine, case-side parameter declarations (`CaseParameter` indirection)
 - `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
 - Persistence/backends (the event log is the seam)
 

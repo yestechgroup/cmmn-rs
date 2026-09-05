@@ -708,6 +708,7 @@ mod tests {
                 task_type: TaskType::User,
                 required_role: None,
                 planning_mode: PlanningMode::None,
+                composition: None,
             }),
             entry_criteria: entry
                 .iter()

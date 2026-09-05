@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use cmmn_core::definition::DefinitionError;
+use cmmn_core::definition::TaskCompositionKind;
 use cmmn_core::duration::DurationError;
 use cmmn_core::expression::ExpressionError;
 use cmmn_core::runtime::{CaseState, TransitionError};
@@ -60,6 +61,42 @@ pub enum EngineError {
     /// Discretionary planning failed.
     #[error(transparent)]
     Planning(#[from] PlanningError),
+    /// A Process/Case/Decision task instance became `Active` but no
+    /// [`crate::TaskExecutor`] is registered for its kind (M2d). The task
+    /// stays `Active`; the caller must register an executor for the kind and
+    /// re-drive the case from before the activation.
+    #[error(
+        "no task executor is registered for {kind:?} tasks, so instance `{instance_id}` cannot execute"
+    )]
+    UnsupportedTask {
+        /// The composition kind without an executor.
+        kind: TaskCompositionKind,
+        /// The task instance that cannot execute.
+        instance_id: String,
+    },
+    /// A parameter mapping of a Process/Case/Decision task could not be
+    /// applied (M2d).
+    #[error(transparent)]
+    TaskMapping(#[from] TaskMappingError),
+}
+
+/// A failure while applying the parameter mappings of a composition task
+/// (M2d).
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum TaskMappingError {
+    /// An input mapping's bound case file item is not in the `Available`
+    /// state (not created yet, or discarded), so no value can be read.
+    #[error(
+        "input mapping `{parameter}` of task instance `{instance_id}` reads case file item `{case_file_item_id}` which is not available"
+    )]
+    InputUnavailable {
+        /// The mapping's parameter name.
+        parameter: String,
+        /// The task instance being executed.
+        instance_id: String,
+        /// The bound case file item definition.
+        case_file_item_id: String,
+    },
 }
 
 /// A failure of a caller-driven timer action or deadline query.

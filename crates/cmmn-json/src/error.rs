@@ -46,4 +46,18 @@ pub enum JsonError {
         #[source]
         source: ExpressionError,
     },
+    /// A parameter mapping transformation could not be rehydrated into a
+    /// FEEL AST (M2d).
+    #[error(
+        "cannot rehydrate transformation of parameter mapping `{parameter}` on task `{plan_item_id}`: {source}"
+    )]
+    TransformationExpression {
+        /// The task carrying the mapping.
+        plan_item_id: String,
+        /// The mapping's parameter name.
+        parameter: String,
+        /// The underlying expression error.
+        #[source]
+        source: ExpressionError,
+    },
 }

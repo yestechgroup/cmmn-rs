@@ -10,28 +10,31 @@
 //! [`CaseEvent`]s are returned in order; the instance's history remains the
 //! sole source of truth (sentry state is replayed from it per apply).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use cmmn_core::definition::{
-    CaseDefinition, CaseFileItemTransition, EventListenerDefinition, OnPart, PlanItemKind,
-    PlanningTableContext, Rule,
+    CaseDefinition, CaseFileItemTransition, EventListenerDefinition, MappingDirection, OnPart,
+    ParameterMapping, PlanItemKind, PlanningTableContext, Rule, TaskComposition,
+    TaskCompositionKind, TaskDefinition,
 };
 use cmmn_core::duration::parse_iso8601_duration;
 use cmmn_core::event::CaseEvent;
-use cmmn_core::expression::Expression;
+use cmmn_core::expression::{Expression, feel_scope_from_json};
 use cmmn_core::ids::{
     ApplicabilityRuleId, CaseId, DiscretionaryItemId, PlanItemDefinitionId, PlanItemInstanceId,
     PlanningTableId, RoleId, SentryId,
 };
 use cmmn_core::runtime::{
-    CaseInstance, CaseState, CaseTransition, PlanItemEvent, PlanItemKindClass, PlanItemState,
-    TransitionError,
+    CaseFileItemState, CaseInstance, CaseState, CaseTransition, PlanItemEvent, PlanItemKindClass,
+    PlanItemState, TransitionError,
 };
 use indexmap::IndexMap;
 
 use crate::action::CaseAction;
-use crate::error::{EngineError, PlanningError, TimerError};
+use crate::error::{EngineError, PlanningError, TaskMappingError, TimerError};
+use crate::executor::{ParameterValue, TaskExecutor, TaskRequest};
 use crate::run_state::{OnPartIndex, OnPartKey, RunState};
 use crate::scope::evaluate_expression;
 
@@ -69,6 +72,11 @@ pub struct CaseEngine {
     /// (Table 5.19 `timerExpression`; invalid ISO-8601 fails construction
     /// like bad FEEL does).
     timer_durations: HashMap<PlanItemDefinitionId, Duration>,
+    /// The registered [`TaskExecutor`]s (M2d), one per composition kind.
+    /// Executors are a service seam, not engine state: they are invoked
+    /// inside `apply`, and their *outcomes* are recorded as history events,
+    /// keeping the engine stateless w.r.t. instances (DESIGN.md).
+    task_executors: HashMap<TaskCompositionKind, Arc<dyn TaskExecutor>>,
 }
 
 /// One discretionary item offered for planning right now.
@@ -115,6 +123,21 @@ impl CaseEngine {
                     && let Some(condition) = &rule.condition
                 {
                     Expression::parse(condition.language, condition.source.clone())?;
+                }
+            }
+        }
+        for item in model.plan_model.plan_items.values() {
+            if let PlanItemKind::Task(task) = &item.kind
+                && let Some(composition) = &task.composition
+            {
+                for mapping in composition.mappings() {
+                    if let Some(transformation) = &mapping.transformation {
+                        // Parameter mapping transformations parse eagerly
+                        // like sentry if-parts; invalid FEEL fails engine
+                        // construction (evaluation re-parses against the
+                        // runtime scope).
+                        Expression::parse(transformation.language, transformation.source.clone())?;
+                    }
                 }
             }
         }
@@ -206,7 +229,25 @@ impl CaseEngine {
             applicability,
             table_by_context,
             timer_durations,
+            task_executors: HashMap::new(),
         })
+    }
+
+    /// Registers `executor` as the executor of composition kind `kind`
+    /// (M2d, builder style).
+    ///
+    /// A later registration for the same kind replaces the earlier one.
+    /// Executors are invoked inside [`CaseEngine::apply`] (and `start`) when
+    /// a Process/Case/Decision task instance of that kind becomes `Active`.
+    /// A task instance that becomes `Active` without a registered executor
+    /// makes the apply fail with [`EngineError::UnsupportedTask`].
+    pub fn with_task_executor(
+        mut self,
+        kind: TaskCompositionKind,
+        executor: Arc<dyn TaskExecutor>,
+    ) -> Self {
+        self.task_executors.insert(kind, executor);
+        self
     }
 
     /// The case definition this engine drives.
@@ -441,8 +482,14 @@ impl CaseEngine {
 
     /// The quiescence loop: replays the history into [`RunState`], then
     /// passes over sentry evaluation, stage-child activation, repetition
-    /// successors, nested-stage auto-completion, and case auto-completion
-    /// until nothing fires.
+    /// successors, nested-stage auto-completion, case auto-completion, and
+    /// composition-task execution until nothing fires.
+    ///
+    /// Composition-task execution runs *after* the auto-completion phases:
+    /// an executor outcome (completion, fault, or mapped case file writes)
+    /// is an event like any other, and only the *next* loop pass may fire
+    /// the sentries it satisfies — so a milestone watching a completed
+    /// ProcessTask occurs before the case auto-completes.
     fn run_to_quiescence(
         &self,
         case: &mut CaseInstance,
@@ -451,6 +498,10 @@ impl CaseEngine {
         terminal: &mut Vec<PlanItemInstanceId>,
     ) -> Result<(), EngineError> {
         let mut run = RunState::replay(&self.model.plan_model, case.history(), &self.on_part_index);
+        // Task instances whose execution this apply already invoked (M2d):
+        // an invocation that did not complete leaves the instance `Active`,
+        // and replay-safe execution must not invoke it a second time.
+        let mut executed = HashSet::new();
         for _iteration in 0..=QUIESCENCE_LIMIT {
             if case.state() != CaseState::Active {
                 return Ok(());
@@ -459,7 +510,15 @@ impl CaseEngine {
                 | self.activate_stage_children(case, &mut run, at, events)?
                 | self.create_repetition_successors(case, &mut run, at, events, terminal)?
                 | self.auto_complete_stages(case, &mut run, at, events, terminal)?
-                | self.auto_complete_case(case, &mut run, at, events)?;
+                | self.auto_complete_case(case, &mut run, at, events)?
+                | self.execute_composition_tasks(
+                    case,
+                    &mut run,
+                    at,
+                    events,
+                    &mut executed,
+                    terminal,
+                )?;
             if !progressed {
                 return Ok(());
             }
@@ -909,6 +968,278 @@ impl CaseEngine {
         } else {
             Err(EngineError::CaseNotActive(case.state()))
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Task composition (M2d): blocking Process/Case/Decision task execution
+    // via the pluggable TaskExecutor seam (§5.4.10.5–7, Table 8.8
+    // `complete`/`fault` rows; see DESIGN.md "Task composition (M2d)")
+    // ------------------------------------------------------------------
+
+    /// The M2d task-execution phase: invokes the registered
+    /// [`TaskExecutor`] for every Process/Case/Decision task instance that
+    /// became `Active` during this apply — a
+    /// [`CaseEvent::PlanItemStarted`] in `events` whose instance is still
+    /// `Active` — and that has not been executed yet (`executed` set).
+    ///
+    /// Invocation happens synchronously, exactly once, inside `apply`, and
+    /// its outcome is recorded as ordinary history events, so replay derives
+    /// the same end state without re-invoking the executor (DESIGN.md). A
+    /// completed invocation applies the output mappings (case file
+    /// create/update events) and then completes the task (Table 8.8
+    /// `complete`); a failed invocation faults it (`Active` → `Failed`,
+    /// Table 8.8 `fault`, which never propagates); an invocation reporting
+    /// `completed = false` leaves the instance `Active` — under the M2d
+    /// synchronous-completion contract the caller supervises such in-flight
+    /// executions (no engine-side polling; documented deferral). An
+    /// activation without a registered executor makes the apply fail with
+    /// [`EngineError::UnsupportedTask`].
+    fn execute_composition_tasks(
+        &self,
+        case: &mut CaseInstance,
+        run: &mut RunState,
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+        executed: &mut HashSet<PlanItemInstanceId>,
+        terminal: &mut Vec<PlanItemInstanceId>,
+    ) -> Result<bool, EngineError> {
+        let mut candidates: Vec<PlanItemInstanceId> = Vec::new();
+        for event in events.iter() {
+            let CaseEvent::PlanItemStarted { item, .. } = event else {
+                continue;
+            };
+            if !executed.insert(item.clone()) {
+                continue;
+            }
+            let still_active = case
+                .plan_item(item)
+                .is_some_and(|instance| instance.state() == PlanItemState::Active);
+            if still_active {
+                candidates.push(item.clone());
+            }
+        }
+        let mut progressed = false;
+        for instance_id in candidates {
+            let Some(composition) = self.composition_of(case, &instance_id) else {
+                continue;
+            };
+            let completed = self.invoke_task(case, run, &instance_id, composition, at, events)?;
+            if completed {
+                // Table 8.8 `complete`: a repetition-rule successor of a
+                // no-entry-criteria task is created by the repetition phase
+                // on the next loop pass.
+                terminal.push(instance_id);
+            }
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+
+    /// The composition payload of the plan item definition instantiating
+    /// `instance_id`, if it is a Process/Case/Decision task.
+    fn composition_of<'m>(
+        &'m self,
+        case: &CaseInstance,
+        instance_id: &PlanItemInstanceId,
+    ) -> Option<&'m TaskComposition> {
+        let instance = case.plan_item(instance_id)?;
+        let item = self
+            .model
+            .plan_model
+            .plan_items
+            .get(&instance.definition_id)?;
+        match &item.kind {
+            PlanItemKind::Task(TaskDefinition {
+                composition: Some(composition),
+                ..
+            }) => Some(composition),
+            _ => None,
+        }
+    }
+
+    /// Invokes the executor for one composition task instance (M2d).
+    ///
+    /// Reads and transforms the input mappings, calls the registered
+    /// executor, then records the outcome: output mappings are written as
+    /// case file create/update transitions (respecting the create-before-
+    /// update rule; the item is created when still in Ø), a completed task
+    /// completes the instance, a failed invocation faults it.
+    ///
+    /// Returns `true` when the invocation completed the task instance (its
+    /// `complete` transitions then feed the repetition phase).
+    fn invoke_task(
+        &self,
+        case: &mut CaseInstance,
+        run: &mut RunState,
+        instance_id: &PlanItemInstanceId,
+        composition: &TaskComposition,
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+    ) -> Result<bool, EngineError> {
+        let Some(definition_id) = case
+            .plan_item(instance_id)
+            .map(|item| item.definition_id.clone())
+        else {
+            return Err(EngineError::Transition(TransitionError::UnknownInstance {
+                id: instance_id.to_string(),
+            }));
+        };
+        let mut inputs = Vec::new();
+        for mapping in composition.mappings() {
+            if mapping.direction != MappingDirection::Input {
+                continue;
+            }
+            let mut value = self.input_mapping_value(case, instance_id, mapping)?;
+            if let Some(transformation) = &mapping.transformation {
+                value = self.transform_value(mapping, transformation, value)?;
+            }
+            inputs.push(ParameterValue {
+                parameter: mapping.parameter.clone(),
+                value: Some(value),
+            });
+        }
+        let kind = composition.kind();
+        let request = TaskRequest {
+            case_id: case.id.clone(),
+            instance_id: instance_id.clone(),
+            definition_id,
+            kind,
+            reference: composition.reference().map(str::to_owned),
+            is_blocking: composition.is_blocking(),
+            inputs,
+        };
+        let Some(executor) = self.task_executors.get(&kind) else {
+            return Err(EngineError::UnsupportedTask {
+                kind,
+                instance_id: instance_id.to_string(),
+            });
+        };
+        let outcome = executor.execute(&request);
+        match outcome {
+            // The invocation failed: the task faults (Table 8.8 `fault`,
+            // "exception or software failure"; §5.4.10.5–7 fault the task
+            // when its reference cannot be resolved). `fault` never
+            // propagates, so the case keeps running.
+            Err(_error) => {
+                let emitted =
+                    case.dispatch_plan_item_event(instance_id, PlanItemEvent::Fault, at)?;
+                run.observe_all(&emitted, &self.on_part_index);
+                events.extend(emitted);
+                Ok(false)
+            }
+            Ok(result) if result.completed => {
+                self.apply_output_mappings(case, run, composition, &result.outputs, at, events)?;
+                let emitted =
+                    case.dispatch_plan_item_event(instance_id, PlanItemEvent::Complete, at)?;
+                run.observe_all(&emitted, &self.on_part_index);
+                events.extend(emitted);
+                Ok(true)
+            }
+            // The invocation was launched but has not completed: the
+            // blocking instance stays `Active`. M2d executes synchronously
+            // and does not poll; supervising the in-flight invocation and
+            // completing the instance later is the caller's concern
+            // (documented deferral — see DESIGN.md).
+            Ok(_) => Ok(false),
+        }
+    }
+
+    /// Reads the case file value bound by an input mapping; an item that is
+    /// not `Available` (not created yet, or discarded) makes the mapping
+    /// unreadable ([`EngineError::TaskMapping`]).
+    fn input_mapping_value(
+        &self,
+        case: &CaseInstance,
+        instance_id: &PlanItemInstanceId,
+        mapping: &ParameterMapping,
+    ) -> Result<serde_json::Value, EngineError> {
+        let unavailable = || {
+            EngineError::TaskMapping(TaskMappingError::InputUnavailable {
+                parameter: mapping.parameter.clone(),
+                instance_id: instance_id.to_string(),
+                case_file_item_id: mapping.case_file_item.to_string(),
+            })
+        };
+        match case.case_file.item(&mapping.case_file_item) {
+            Some(item) if item.state() == Some(CaseFileItemState::Available) => {
+                item.value.clone().ok_or_else(unavailable)
+            }
+            _ => Err(unavailable()),
+        }
+    }
+
+    /// Evaluates a mapping's optional FEEL transformation on the transferred
+    /// value. The value is exposed in the evaluation scope under the mapping
+    /// `parameter` name and under `value`.
+    fn transform_value(
+        &self,
+        mapping: &ParameterMapping,
+        transformation: &Expression,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, EngineError> {
+        let mut root = serde_json::Map::new();
+        root.insert("value".to_owned(), value.clone());
+        root.insert(mapping.parameter.clone(), value);
+        let scope = feel_scope_from_json(&serde_json::Value::Object(root)).map_err(|err| {
+            EngineError::Expression(cmmn_core::expression::ExpressionError::DataConversion {
+                message: err.to_string(),
+            })
+        })?;
+        Ok(transformation.evaluate_json(&scope)?)
+    }
+
+    /// Writes the result outputs of a completed invocation: every output
+    /// mapping whose parameter is present in `outputs` writes the mapped
+    /// value to its bound case file item — `create` while the item is still
+    /// in Ø (the case file create-before-update rule), `update` otherwise.
+    /// Unrecognized output parameters are ignored.
+    fn apply_output_mappings(
+        &self,
+        case: &mut CaseInstance,
+        run: &mut RunState,
+        composition: &TaskComposition,
+        outputs: &[ParameterValue],
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+    ) -> Result<(), EngineError> {
+        for mapping in composition.mappings() {
+            if mapping.direction != MappingDirection::Output {
+                continue;
+            }
+            let Some(value) = outputs
+                .iter()
+                .find(|output| output.parameter == mapping.parameter)
+                .and_then(|output| output.value.clone())
+            else {
+                continue;
+            };
+            let value = match &mapping.transformation {
+                Some(transformation) => self.transform_value(mapping, transformation, value)?,
+                None => value,
+            };
+            // Respect the case file create-before-update rule: an item still
+            // in Ø is created, an `Available` one updated. A discarded item
+            // is rejected by the core transition (as is any write to a
+            // terminal item), failing the apply.
+            let created = case
+                .case_file
+                .item(&mapping.case_file_item)
+                .is_some_and(|item| item.state().is_some());
+            let transition = if created {
+                CaseFileItemTransition::Update
+            } else {
+                CaseFileItemTransition::Create
+            };
+            let emitted = case.apply_case_file_transition(
+                &mapping.case_file_item,
+                transition,
+                Some(value),
+                at,
+            )?;
+            run.observe_all(&emitted, &self.on_part_index);
+            events.extend(emitted);
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1390,6 +1721,7 @@ mod tests {
                 task_type: TaskType::User,
                 required_role: None,
                 planning_mode: PlanningMode::None,
+                composition: None,
             }),
             entry_criteria: entry.to_vec(),
             exit_criteria: Vec::new(),

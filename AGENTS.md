@@ -5,9 +5,10 @@ Rust workspace (edition 2024), CMMN 1.1 case engine. Three crates: `cmmn-core` (
 ## Commands
 
 ```sh
-cargo test --workspace                          # full suite (~126 tests, fast, no services)
+cargo test --workspace                          # full suite (~208 tests, fast, no services)
 cargo test -p cmmn-engine                       # one crate (unit + E2E)
 cargo test -p cmmn-engine --test trust_onboarding_e2e   # the E2E scenario only
+cargo test -p cmmn-engine --test loan_approval_e2e     # the M2d composition E2E (mock executor)
 cargo clippy --workspace --all-targets && cargo fmt --check
 ```
 
@@ -31,13 +32,15 @@ Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatti
 - Entry/exit criteria are `Criterion` elements that *reference* sentries; sentries live flat in `CasePlanModel`.
 - Event listeners are **criterion-free by spec** (Table 5.24: no entry *or* exit criteria on EventListener plan items; no exit criteria on milestones) — validation rejects them. A timer's clock therefore cannot be gated by entry criteria; the spec's hook is `timerStart` (deferred).
 - Timers are **caller-driven**: no engine-side scheduling, no timer state — `CaseEngine::timer_deadlines`/`due_timers` derive absolute deadlines from definition + instance state + history, and `CaseAction::TimerFired` validates (active case, Timer def, armed, `at ≥ deadline`) before dispatching plain `occur`. Arming rule: instance `Available` + all ancestors `Active`; anchor = max(instance `created_at`/last `PlanItemResumed`, ancestors' `started_at`); suspension disarms and a `resume` restarts the full duration (spec-silent; our documented rule). `UserEvent` works only on `User` listeners. No `CaseEvent::TimerFired` exists — an expired timer is a `PlanItemOccurred` like any occurrence.
+- Composition tasks (Process/Case/Decision, M2d) execute through the **`TaskExecutor` seam, once, at activation** inside `apply`: when a task instance becomes `Active`, the engine invokes the registered executor and records the outcome as ordinary events (case file writes + `complete`, or `fault`). Executor `Ok(completed = true)` completes the task; `Ok(completed = false)` leaves it `Active` (in-flight, caller-supervised — no polling); `Err` **faults** the task (Table 8.8 `fault` never propagates); no executor registered → `EngineError::UnsupportedTask`. Never re-invoke executors on replay or later applies (a per-apply `executed` set tracks invocations; the history, not the executor, is the source of truth). Executor-driven completions run in a quiescence phase *after* auto-completion so downstream sentries fire before the case auto-completes.
+- `isBlocking` default is TRUE (Table 5.39, XSD); a non-blocking task MUST NOT carry output mappings (validation enforces). Mapping `transformation`s are FEEL expressions evaluated against a scope exposing the value under its `parameter` name and under `value`; they parse eagerly at engine construction (bad FEEL fails like sentry if-parts) and rehydrate via `rehydrate_case_definition`.
 
 State changes must go through guarded `transition()` methods (state fields are private); never mutate states directly. Propagation/cascade semantics follow spec Table 8.9 and are implemented in `CaseInstance::dispatch_plan_item_event`.
 
 ## Serialization gotchas
 
 - Expression ASTs are `#[serde(skip)]`. Deserializing with plain serde yields expressions without ASTs — use `cmmn_json::deserialize_case_definition` (parse + validate + rehydrate), or call `rehydrate_case_definition`.
-- `serde_json` lacks `preserve_order`, so `to_value` alphabetically sorts map keys (IndexMap order lost). String paths (`to_string_pretty`) preserve order. `crates/cmmn-json/fixtures/trust-onboarding.case.json` is byte-exact-test-verified — regenerate it via `to_string_pretty` if definition types change, don't hand-edit blindly.
+- `serde_json` lacks `preserve_order`, so `to_value` alphabetically sorts map keys (IndexMap order lost). String paths (`to_string_pretty`) preserve order. `crates/cmmn-json/fixtures/trust-onboarding.case.json` and `crates/cmmn-json/fixtures/loan-approval.case.json` are byte-exact-test-verified — regenerate them via `to_string_pretty` if definition types change, don't hand-edit blindly.
 - dsntk FEEL quirk: the lexer decides dotted-path vs. name at parse time from the scope, so evaluation re-parses the source against the runtime scope; the eagerly parsed AST is load-time validation only. FEEL scope keys = case file item id AND name (both).
 - Runtime case file items start empty: `CaseFileCreate` must precede `CaseFileUpdate` for an item.
 
@@ -47,7 +50,7 @@ State changes must go through guarded `transition()` methods (state fields are p
 
 ## Scope discipline (M2)
 
-Deferred features are listed at the bottom of DESIGN.md (discretionary stages, planning into non-Active contexts, timer start triggers, parameter mapping, DMN tasks, XML import, CLI, persistence). Check there before inventing fields.
+Deferred features are listed at the bottom of DESIGN.md (discretionary stages, planning into non-Active contexts, timer start triggers, in-flight/supervised composition execution, child-case lifecycle, DMN-in-engine, `*RefExpression`s, XML import, CLI, persistence). Check there before inventing fields.
 
 Planning-specific traps:
 

@@ -3,7 +3,9 @@
 //! JSON objects become FEEL contexts, arrays become lists, and
 //! numbers/strings/booleans/nulls become the corresponding FEEL values,
 //! so sentry conditions like `trustees > 0` or `risk.rating = "high"`
-//! can be evaluated against case file data.
+//! can be evaluated against case file data. The reverse conversion
+//! ([`feel_value_to_json`]) turns an evaluated FEEL value back into JSON,
+//! e.g. for parameter-mapping transformation results (M2d).
 
 use std::str::FromStr;
 
@@ -83,9 +85,53 @@ fn json_number_to_feel_number(number: &JsonNumber) -> Result<FeelNumber, ScopeEr
     })
 }
 
+/// Converts an evaluated FEEL value into the corresponding JSON value — the
+/// inverse of the JSON→FEEL conversion above (used to round-trip parameter
+/// mapping transformation results through the case file, M2d).
+///
+/// Booleans, numbers, strings, nulls, lists, and contexts map directly;
+/// FEEL values without a JSON representation (dates, functions, ranges,
+/// intervals, ...) are rejected as unsupported.
+pub fn feel_value_to_json(value: &Value) -> Result<serde_json::Value, ScopeError> {
+    let json = match value {
+        Value::Boolean(flag) => serde_json::Value::Bool(*flag),
+        Value::Number(number) => {
+            let json_number = JsonNumber::from_str(&number.to_string()).map_err(|_| {
+                ScopeError::UnsupportedValue {
+                    message: format!("FEEL number cannot be represented as JSON: {number}"),
+                }
+            })?;
+            serde_json::Value::Number(json_number)
+        }
+        Value::String(text) => serde_json::Value::String(text.clone()),
+        Value::Null(None) => serde_json::Value::Null,
+        Value::List(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(feel_value_to_json(item)?);
+            }
+            serde_json::Value::Array(values)
+        }
+        Value::Context(context) => {
+            let mut map = serde_json::Map::new();
+            for (name, entry) in context.get_entries() {
+                map.insert(name.as_str().to_owned(), feel_value_to_json(entry)?);
+            }
+            serde_json::Value::Object(map)
+        }
+        other => {
+            return Err(ScopeError::UnsupportedValue {
+                message: format!("FEEL value has no JSON representation: {other}"),
+            });
+        }
+    };
+    Ok(json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expression::{Expression, ExpressionLanguage};
     use serde_json::json;
 
     #[test]
@@ -129,6 +175,52 @@ mod tests {
     #[test]
     fn non_object_root_is_rejected() {
         let err = feel_scope_from_json(&json!("nope")).err().unwrap();
+        assert!(matches!(err, ScopeError::UnsupportedValue { .. }));
+    }
+
+    #[test]
+    fn feel_values_convert_back_to_json() {
+        use serde_json::{Value as JsonValue, json};
+        // The inverse of the scope conversion: booleans, numbers, strings,
+        // nulls, lists, and contexts round-trip.
+        for (feel, json) in [
+            (Value::Boolean(true), json!(true)),
+            (
+                Value::Number(FeelNumber::from_str("42").unwrap()),
+                json!(42),
+            ),
+            (Value::String("x".to_owned()), json!("x")),
+            (Value::Null(None), json!(null)),
+        ] {
+            assert_eq!(feel_value_to_json(&feel).unwrap(), json);
+        }
+        let list = Value::List(vec![
+            Value::Number(FeelNumber::from(1)),
+            Value::Boolean(false),
+        ]);
+        assert_eq!(feel_value_to_json(&list).unwrap(), json!([1, false]));
+        let mut context = FeelContext::new();
+        context.set_entry(&Name::from("rating"), Value::String("high".to_owned()));
+        let object = feel_value_to_json(&Value::Context(context)).unwrap();
+        assert_eq!(
+            object,
+            JsonValue::Object(serde_json::Map::from_iter([(
+                "rating".to_owned(),
+                json!("high"),
+            )]))
+        );
+    }
+
+    #[test]
+    fn values_without_json_representation_are_rejected() {
+        use dsntk_feel::values::Value;
+        use serde_json::json;
+        let date = feel_scope_from_json(&json!({ "d": "2026-09-05" })).unwrap();
+        let parsed = Expression::parse(ExpressionLanguage::Feel, "date(\"2026-09-05\")").unwrap();
+        let Value::Date(date) = parsed.evaluate(&date).unwrap() else {
+            panic!("expected a date value");
+        };
+        let err = feel_value_to_json(&Value::Date(date)).err().unwrap();
         assert!(matches!(err, ScopeError::UnsupportedValue { .. }));
     }
 }
