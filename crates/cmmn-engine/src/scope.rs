@@ -1,4 +1,5 @@
-//! Case-file → FEEL scope projection for sentry if-parts.
+//! Case-file → FEEL scope projection for sentry if-parts and plan item
+//! rule conditions.
 //!
 //! Every case file item is exposed under both its definition id and its
 //! human-readable name (e.g. `trustees` and `Trustees`), children are merged
@@ -14,8 +15,9 @@ use serde_json::Value;
 
 use crate::error::EngineError;
 
-/// Evaluates a sentry if-part against the case file of `case`.
-pub(crate) fn evaluate_if_part(
+/// Evaluates a boolean expression (a sentry if-part or a plan item rule
+/// condition) against the case file of `case`.
+pub(crate) fn evaluate_expression(
     model: &CaseDefinition,
     case: &CaseInstance,
     expression: &Expression,

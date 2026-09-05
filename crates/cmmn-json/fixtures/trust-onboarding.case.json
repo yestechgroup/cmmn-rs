@@ -207,7 +207,8 @@
           }
         },
         "entry_criteria": [],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "establish_trust": {
         "id": "establish_trust",
@@ -223,7 +224,8 @@
           }
         },
         "entry_criteria": [],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "collect_trust_deed": {
         "id": "collect_trust_deed",
@@ -236,7 +238,8 @@
           }
         },
         "entry_criteria": [],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "identify_settlor": {
         "id": "identify_settlor",
@@ -254,7 +257,8 @@
             "sentry_ref": "sentry_trust_deed_created"
           }
         ],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "identify_trustees": {
         "id": "identify_trustees",
@@ -272,7 +276,8 @@
             "sentry_ref": "sentry_trustees_updated"
           }
         ],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "verify": {
         "id": "verify",
@@ -289,7 +294,8 @@
           }
         },
         "entry_criteria": [],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "verify_identity": {
         "id": "verify_identity",
@@ -307,7 +313,8 @@
             "id": "crit_verify_identity_exit",
             "sentry_ref": "sentry_verification_timed_out"
           }
-        ]
+        ],
+        "control": null
       },
       "check_documents": {
         "id": "check_documents",
@@ -320,7 +327,8 @@
           }
         },
         "entry_criteria": [],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "screen_sanctions": {
         "id": "screen_sanctions",
@@ -338,7 +346,17 @@
             "sentry_ref": "sentry_kyc_occurred"
           }
         ],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": {
+          "manual_activation_rule": {
+            "condition": {
+              "language": "Feel",
+              "source": "count(trustees) > 0"
+            }
+          },
+          "required_rule": null,
+          "repetition_rule": null
+        }
       },
       "verification_timeout": {
         "id": "verification_timeout",
@@ -351,7 +369,8 @@
           }
         },
         "entry_criteria": [],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "kyc_complete": {
         "id": "kyc_complete",
@@ -365,7 +384,14 @@
             "sentry_ref": "sentry_verify_tasks_completed"
           }
         ],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": {
+          "manual_activation_rule": null,
+          "required_rule": {
+            "condition": null
+          },
+          "repetition_rule": null
+        }
       },
       "risk_assessment": {
         "id": "risk_assessment",
@@ -384,7 +410,8 @@
             "sentry_ref": "sentry_kyc_occurred"
           }
         ],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       },
       "enhanced_due_diligence": {
         "id": "enhanced_due_diligence",
@@ -402,7 +429,8 @@
             "sentry_ref": "sentry_beneficiaries_updated"
           }
         ],
-        "exit_criteria": []
+        "exit_criteria": [],
+        "control": null
       }
     },
     "sentries": {

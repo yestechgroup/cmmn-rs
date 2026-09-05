@@ -10,23 +10,23 @@
 //! [`CaseEvent`]s are returned in order; the instance's history remains the
 //! sole source of truth (sentry state is replayed from it per apply).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use cmmn_core::definition::{CaseDefinition, CaseFileItemTransition, OnPart, PlanItemKind};
+use cmmn_core::definition::{CaseDefinition, CaseFileItemTransition, OnPart, PlanItemKind, Rule};
 use cmmn_core::event::CaseEvent;
 use cmmn_core::expression::Expression;
 use cmmn_core::ids::{CaseId, PlanItemDefinitionId, PlanItemInstanceId, SentryId};
 use cmmn_core::runtime::{
-    CaseInstance, CaseState, CaseTransition, PlanItemEvent, PlanItemInstance, PlanItemKindClass,
-    PlanItemState,
+    CaseInstance, CaseState, CaseTransition, PlanItemEvent, PlanItemKindClass, PlanItemState,
+    TransitionError,
 };
 use indexmap::IndexMap;
 
 use crate::action::CaseAction;
 use crate::error::EngineError;
 use crate::run_state::{OnPartIndex, OnPartKey, RunState};
-use crate::scope::evaluate_if_part;
+use crate::scope::evaluate_expression;
 
 /// Safety cap for the quiescence loop.
 const QUIESCENCE_LIMIT: usize = 10_000;
@@ -57,9 +57,9 @@ pub struct CaseEngine {
 }
 
 impl CaseEngine {
-    /// Validates the model, eagerly parses every sentry if-part (invalid FEEL
-    /// is a construction error), and builds the on-part and criterion
-    /// reverse indexes.
+    /// Validates the model, eagerly parses every sentry if-part and plan
+    /// item rule condition (invalid FEEL is a construction error), and
+    /// builds the on-part and criterion reverse indexes.
     pub fn new(model: CaseDefinition) -> Result<Self, EngineError> {
         model.validate()?;
         let mut if_parts = IndexMap::new();
@@ -67,6 +67,22 @@ impl CaseEngine {
             if let Some(if_part) = &sentry.if_part {
                 let parsed = Expression::parse(if_part.language, if_part.source.clone())?;
                 if_parts.insert(sentry.id.clone(), parsed);
+            }
+        }
+        for item in model.plan_model.plan_items.values() {
+            let Some(control) = &item.control else {
+                continue;
+            };
+            for rule in [
+                &control.manual_activation_rule,
+                &control.required_rule,
+                &control.repetition_rule,
+            ] {
+                if let Some(rule) = rule
+                    && let Some(condition) = &rule.condition
+                {
+                    Expression::parse(condition.language, condition.source.clone())?;
+                }
             }
         }
         let mut on_part_index: OnPartIndex = HashMap::new();
@@ -145,6 +161,26 @@ impl CaseEngine {
             .map(|item| item.id.clone())
     }
 
+    /// The instance of `definition_id` whose criterion-arming state matches:
+    /// an `Available` instance for entry criteria, an `Active` one for exit
+    /// criteria (§8.5). With repetition there can be several instances of
+    /// one definition; the first matching instance in insertion order wins.
+    fn find_armed_instance(
+        case: &CaseInstance,
+        definition_id: &PlanItemDefinitionId,
+        is_exit: bool,
+    ) -> Option<PlanItemInstanceId> {
+        let wanted = if is_exit {
+            PlanItemState::Active
+        } else {
+            PlanItemState::Available
+        };
+        case.plan_items
+            .values()
+            .find(|item| &item.definition_id == definition_id && item.state() == wanted)
+            .map(|item| item.id.clone())
+    }
+
     /// Starts a case: instantiates the plan model via the core, replays the
     /// start events, and runs the quiescence loop.
     pub fn start(
@@ -158,7 +194,8 @@ impl CaseEngine {
             .iter()
             .map(|record| record.event.clone())
             .collect();
-        self.run_to_quiescence(&mut case, at, &mut events)?;
+        let mut terminal = Vec::new();
+        self.run_to_quiescence(&mut case, at, &mut events, &mut terminal)?;
         Ok((case, events))
     }
 
@@ -169,7 +206,9 @@ impl CaseEngine {
     /// Plan item work and the suspend/terminate/complete case transitions
     /// require an active case ([`EngineError::CaseNotActive`]); case file
     /// work is allowed in any non-closed case state and `resume` in any
-    /// state the core transition table accepts.
+    /// state the core transition table accepts. `CompleteCase` additionally
+    /// rejects completion while required items are unsettled
+    /// ([`TransitionError::CaseNotCompletable`], §8.6.3).
     pub fn apply(
         &self,
         case: &mut CaseInstance,
@@ -183,10 +222,19 @@ impl CaseEngine {
             });
         }
         let mut events = Vec::new();
+        // Worker-driven `complete`/`terminate` transitions of this apply,
+        // for the repetition phase (Table 8.8 re-evaluates the repetition
+        // rule on exactly these transitions; `exit` never repeats).
+        let mut terminal = Vec::new();
         match action {
-            CaseAction::Enable(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Enable, at, &mut events)?
-            }
+            CaseAction::Enable(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Enable,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
             CaseAction::Start(id) => {
                 self.require_active(case)?;
                 let event = match case.plan_item(&id).map(|item| item.state()) {
@@ -196,30 +244,70 @@ impl CaseEngine {
                 let emitted = case.dispatch_plan_item_event(&id, event, at)?;
                 events.extend(emitted);
             }
-            CaseAction::Complete(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Complete, at, &mut events)?
-            }
-            CaseAction::Suspend(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Suspend, at, &mut events)?
-            }
-            CaseAction::Resume(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Resume, at, &mut events)?
-            }
-            CaseAction::Terminate(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Terminate, at, &mut events)?
-            }
-            CaseAction::Disable(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Disable, at, &mut events)?
-            }
-            CaseAction::ReEnable(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Reenable, at, &mut events)?
-            }
-            CaseAction::Fault(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Fault, at, &mut events)?
-            }
-            CaseAction::UserEvent(id) => {
-                self.dispatch_item(case, &id, PlanItemEvent::Occur, at, &mut events)?
-            }
+            CaseAction::Complete(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Complete,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::Suspend(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Suspend,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::Resume(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Resume,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::Terminate(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Terminate,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::Disable(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Disable,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::ReEnable(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Reenable,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::Fault(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Fault,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
+            CaseAction::UserEvent(id) => self.dispatch_item(
+                case,
+                &id,
+                PlanItemEvent::Occur,
+                at,
+                &mut events,
+                &mut terminal,
+            )?,
             CaseAction::CaseFileCreate(item, value) => {
                 let emitted = case.apply_case_file_transition(
                     &item,
@@ -272,32 +360,42 @@ impl CaseEngine {
             }
             CaseAction::CompleteCase => {
                 self.require_active(case)?;
+                let blockers = self.completion_blockers(case)?;
+                if !blockers.is_empty() {
+                    return Err(EngineError::Transition(
+                        TransitionError::CaseNotCompletable {
+                            blocking: blockers.iter().map(|id| id.to_string()).collect(),
+                        },
+                    ));
+                }
                 let emitted = case.transition(CaseTransition::Complete, at)?;
                 events.extend(emitted);
             }
         }
-        self.run_to_quiescence(case, at, &mut events)?;
+        self.run_to_quiescence(case, at, &mut events, &mut terminal)?;
         Ok(events)
     }
 
     /// The quiescence loop: replays the history into [`RunState`], then
-    /// passes over sentry evaluation, stage-child activation, nested-stage
-    /// auto-completion, and case auto-completion until nothing fires.
+    /// passes over sentry evaluation, stage-child activation, repetition
+    /// successors, nested-stage auto-completion, and case auto-completion
+    /// until nothing fires.
     fn run_to_quiescence(
         &self,
         case: &mut CaseInstance,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
+        terminal: &mut Vec<PlanItemInstanceId>,
     ) -> Result<(), EngineError> {
         let mut run = RunState::replay(&self.model.plan_model, case.history(), &self.on_part_index);
-        let mut activated: HashSet<PlanItemInstanceId> = HashSet::new();
         for _iteration in 0..=QUIESCENCE_LIMIT {
             if case.state() != CaseState::Active {
                 return Ok(());
             }
             let progressed = self.evaluate_sentries(case, &mut run, at, events)?
-                | self.activate_started_stages(case, &mut run, at, events, &mut activated)?
-                | self.auto_complete_stages(case, &mut run, at, events)?
+                | self.activate_stage_children(case, &mut run, at, events)?
+                | self.create_repetition_successors(case, &mut run, at, events, terminal)?
+                | self.auto_complete_stages(case, &mut run, at, events, terminal)?
                 | self.auto_complete_case(case, &mut run, at, events)?;
             if !progressed {
                 return Ok(());
@@ -306,16 +404,84 @@ impl CaseEngine {
         Err(EngineError::DidNotQuiesce(QUIESCENCE_LIMIT))
     }
 
+    /// The rule bookkeeping helper: `None` rule → `default` (Table 5.51),
+    /// condition-less rule → TRUE, otherwise the FEEL condition evaluated
+    /// against the current case file.
+    ///
+    /// Rule values are evaluated at decision time instead of being captured
+    /// at `create` and maintained (Table 8.8's "SHOULD be maintained"): the
+    /// engine keeps no per-instance mutable state, so every decision must be
+    /// derivable from definition + history + case file. For the common
+    /// monotone conditions the two readings agree.
+    fn evaluate_rule(
+        &self,
+        case: &CaseInstance,
+        rule: Option<&Rule>,
+        default: bool,
+    ) -> Result<bool, EngineError> {
+        match rule {
+            None => Ok(default),
+            Some(rule) => match &rule.condition {
+                None => Ok(true),
+                Some(condition) => evaluate_expression(&self.model, case, condition),
+            },
+        }
+    }
+
+    /// The entry decision (§8.6.2, Table 8.8 `enable`/`start` rows): when an
+    /// entry criterion fires — or Table 8.7's missing-entry-criterion TRUE —
+    /// the ManualActivationRule is evaluated against the case file as it is
+    /// at that moment. TRUE → `enable` (the instance waits in `Enabled` for
+    /// a human); FALSE → `start` (the instance auto-activates).
+    fn entry_decision(
+        &self,
+        case: &CaseInstance,
+        definition_id: &PlanItemDefinitionId,
+    ) -> Result<PlanItemEvent, EngineError> {
+        let rule = self
+            .model
+            .plan_model
+            .plan_items
+            .get(definition_id)
+            .and_then(|item| item.control.as_ref())
+            .and_then(|control| control.manual_activation_rule.as_ref());
+        let manual = self.evaluate_rule(case, rule, true)?;
+        Ok(if manual {
+            PlanItemEvent::Enable
+        } else {
+            PlanItemEvent::Start
+        })
+    }
+
+    /// Whether the plan item definition is required (§8.6.3): its
+    /// RequiredRule evaluates TRUE; absent rule → default FALSE.
+    fn is_required(
+        &self,
+        case: &CaseInstance,
+        definition_id: &PlanItemDefinitionId,
+    ) -> Result<bool, EngineError> {
+        let rule = self
+            .model
+            .plan_model
+            .plan_items
+            .get(definition_id)
+            .and_then(|item| item.control.as_ref())
+            .and_then(|control| control.required_rule.as_ref());
+        self.evaluate_rule(case, rule, false)
+    }
+
     /// Evaluates all fully accumulated, unconsumed, armed criteria until a
     /// full scan produces no firing.
     ///
     /// Firing emits [`CaseEvent::SentrySatisfied`] (one per criterion) and
-    /// dispatches the criterion's effect: `enable` for entry criteria on
-    /// Stage/Task (manual activation defaults to TRUE — no MAR model in M1),
-    /// `occur` for entry criteria on Milestone/EventListener, and `exit` for
-    /// exit criteria. If-parts evaluate against the current case file; a
-    /// FALSE result leaves the accumulation intact for re-evaluation on
-    /// later passes (spec-notes §8.2.1 default).
+    /// dispatches the criterion's effect: for entry criteria on Stage/Task
+    /// the ManualActivationRule decides `enable` vs `start` (§8.6.2 — the
+    /// rule is evaluated here, at the moment the sentry becomes TRUE);
+    /// entry criteria on Milestone/EventListener dispatch `occur` (those
+    /// kinds have no manual activation, Table 5.55); exit criteria dispatch
+    /// `exit`. If-parts evaluate against the current case file; a FALSE
+    /// result leaves the accumulation intact for re-evaluation on later
+    /// passes (spec-notes §8.2.1 default).
     fn evaluate_sentries(
         &self,
         case: &mut CaseInstance,
@@ -340,18 +506,13 @@ impl CaseEngine {
                     if run.is_consumed(&criterion.owner, sentry_id) {
                         continue;
                     }
-                    let Some(instance_id) = Self::find_instance(case, &criterion.owner) else {
+                    let Some(instance_id) =
+                        Self::find_armed_instance(case, &criterion.owner, criterion.is_exit)
+                    else {
                         continue;
                     };
-                    let armed = match case.plan_item(&instance_id) {
-                        Some(instance) => is_armed(instance, criterion.is_exit),
-                        None => false,
-                    };
-                    if !armed {
-                        continue;
-                    }
                     let fires = match self.if_parts.get(sentry_id) {
-                        Some(expression) => evaluate_if_part(&self.model, case, expression)?,
+                        Some(expression) => evaluate_expression(&self.model, case, expression)?,
                         None => true,
                     };
                     if !fires {
@@ -373,7 +534,9 @@ impl CaseEngine {
                         criterion.is_exit,
                         self.kind_classes.get(&criterion.owner).copied(),
                     ) {
-                        (false, Some(PlanItemKindClass::StageTask)) => PlanItemEvent::Enable,
+                        (false, Some(PlanItemKindClass::StageTask)) => {
+                            self.entry_decision(case, &criterion.owner)?
+                        }
                         (false, _) => PlanItemEvent::Occur,
                         (true, _) => PlanItemEvent::Exit,
                     };
@@ -391,34 +554,34 @@ impl CaseEngine {
     }
 
     /// Applies the immediate entry decision (Table 8.7: missing entry
-    /// criterion = TRUE, MAR default TRUE → `enable`) to the unconditional
-    /// Stage/Task children of every stage instance started during this
-    /// apply; deeper stages activate when they themselves are started.
-    fn activate_started_stages(
+    /// criterion = TRUE; the ManualActivationRule then picks `enable` vs
+    /// `start`, §8.6.2) to the dormant Stage/Task children of every Active
+    /// stage instance — including the root case plan (whose children are
+    /// activated on the first pass of `start`) and repetition successors
+    /// created during this apply. Deeper stages activate when they
+    /// themselves are started.
+    fn activate_stage_children(
         &self,
         case: &mut CaseInstance,
         run: &mut RunState,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
-        activated: &mut HashSet<PlanItemInstanceId>,
     ) -> Result<bool, EngineError> {
         let mut progressed = false;
-        let started: Vec<PlanItemInstanceId> = events
-            .iter()
-            .filter_map(|event| match event {
-                CaseEvent::PlanItemStarted { item, .. } => Some(item.clone()),
-                _ => None,
+        let active_stages: Vec<PlanItemInstanceId> = case
+            .plan_items
+            .values()
+            .filter(|instance| {
+                instance.state() == PlanItemState::Active
+                    && self.stages.contains_key(&instance.definition_id)
             })
-            .filter(|item| activated.insert(item.clone()))
+            .map(|instance| instance.id.clone())
             .collect();
-        for stage_instance in started {
-            let Some(instance) = case.plan_item(&stage_instance) else {
-                continue;
-            };
-            if instance.state() != PlanItemState::Active {
-                continue;
-            }
-            let Some(info) = self.stages.get(&instance.definition_id) else {
+        for stage_id in active_stages {
+            let Some(info) = case
+                .plan_item(&stage_id)
+                .and_then(|instance| self.stages.get(&instance.definition_id))
+            else {
                 continue;
             };
             for child_definition in &info.children {
@@ -434,36 +597,110 @@ impl CaseEngine {
                 {
                     continue;
                 }
-                let Some(child_id) = Self::find_instance(case, child_definition) else {
-                    continue;
-                };
-                let dormant = case
-                    .plan_item(&child_id)
-                    .is_some_and(|child| child.state() == PlanItemState::Available);
-                if !dormant {
-                    continue;
+                let dormant: Vec<PlanItemInstanceId> = case
+                    .plan_items
+                    .values()
+                    .filter(|item| {
+                        &item.definition_id == child_definition
+                            && item.parent.as_ref() == Some(&stage_id)
+                            && item.state() == PlanItemState::Available
+                    })
+                    .map(|item| item.id.clone())
+                    .collect();
+                for child_id in dormant {
+                    let event = self.entry_decision(case, child_definition)?;
+                    let emitted = case.dispatch_plan_item_event(&child_id, event, at)?;
+                    run.observe_all(&emitted, &self.on_part_index);
+                    events.extend(emitted);
+                    progressed = true;
                 }
-                let emitted =
-                    case.dispatch_plan_item_event(&child_id, PlanItemEvent::Enable, at)?;
-                run.observe_all(&emitted, &self.on_part_index);
-                events.extend(emitted);
-                progressed = true;
             }
         }
         Ok(progressed)
     }
 
-    /// Auto-completes active nested stages (Table 8.12): with
-    /// `auto_complete = true` when no child is `Active`/`Enabled`/`Suspended`
-    /// (dormant `Available` children are abandoned); with
-    /// `auto_complete = false` when all children are settled. The root stage
-    /// is excluded — the case completes through [`Self::auto_complete_case`].
+    /// Creates repetition successors (Table 8.8 `complete`/`terminate`
+    /// rows, §8.6.4): an instance of a definition with **no entry criteria**
+    /// whose repetition rule evaluates TRUE (against the current case file)
+    /// gets a fresh `Available` successor of the same definition under the
+    /// same parent; the successor then goes through the ordinary
+    /// activation/entry flow.
+    ///
+    /// Scope decisions (documented in DESIGN.md): only Stage/Task items
+    /// repeat on `complete`/`terminate` here — the entry-criterion-driven
+    /// repetition path (§8.6.4, incl. milestones) needs per-instance
+    /// criterion consumption plus arming windows and is deferred — and the
+    /// `exit` transition never repeats (Table 8.8 has no repetition clause
+    /// on its `exit` row), which is why eligibility is tracked at the
+    /// dispatch sites rather than from `PlanItemTerminated` events, whose
+    /// domain event merges `terminate` and `exit`.
+    fn create_repetition_successors(
+        &self,
+        case: &mut CaseInstance,
+        run: &mut RunState,
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+        terminal: &mut Vec<PlanItemInstanceId>,
+    ) -> Result<bool, EngineError> {
+        let mut progressed = false;
+        for instance_id in terminal.drain(..) {
+            let Some((definition_id, parent)) = case.plan_item(&instance_id).and_then(|instance| {
+                if instance.state().is_terminal() {
+                    instance
+                        .parent
+                        .clone()
+                        .map(|parent| (instance.definition_id.clone(), parent))
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some(definition) = self.model.plan_model.plan_items.get(&definition_id) else {
+                continue;
+            };
+            if !definition.entry_criteria.is_empty()
+                || self.kind_classes.get(&definition_id).copied()
+                    != Some(PlanItemKindClass::StageTask)
+            {
+                continue;
+            }
+            let rule = definition
+                .control
+                .as_ref()
+                .and_then(|control| control.repetition_rule.as_ref());
+            if !self.evaluate_rule(case, rule, false)? {
+                continue;
+            }
+            let (_successor, created) =
+                case.create_plan_item_instance(&self.model, &definition_id, &parent, at)?;
+            run.observe_all(&created, &self.on_part_index);
+            events.extend(created);
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+
+    /// Auto-completes active nested stages (Table 8.12):
+    ///
+    /// - `auto_complete = true`: no child is `Active` (and — M1 refinement,
+    ///   see DESIGN.md — no child `Enabled`/`Suspended` either), and every
+    ///   **required** child is settled (`Disabled`/`Completed`/`Terminated`/
+    ///   `Failed`). Non-required dormant `Available` children are abandoned.
+    /// - `auto_complete = false`: no child open and all children settled.
+    ///
+    /// Required-ness is the RequiredRule evaluated against the current case
+    /// file (§8.6.3, decision-time evaluation). The root stage is excluded —
+    /// the case completes through [`Self::auto_complete_case`]. Completed
+    /// stage instances are recorded as worker-completions for the repetition
+    /// phase (Table 8.8 `complete` row).
     fn auto_complete_stages(
         &self,
         case: &mut CaseInstance,
         run: &mut RunState,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
+        terminal: &mut Vec<PlanItemInstanceId>,
     ) -> Result<bool, EngineError> {
         let mut progressed = false;
         loop {
@@ -479,26 +716,7 @@ impl CaseEngine {
                     continue;
                 };
                 let children = case.children_of(instance_id);
-                let done = |child_states: &[PlanItemState]| {
-                    if info.auto_complete {
-                        child_states.iter().all(|state| {
-                            !matches!(
-                                state,
-                                PlanItemState::Active
-                                    | PlanItemState::Enabled
-                                    | PlanItemState::Suspended
-                            )
-                        })
-                    } else {
-                        !child_states.is_empty()
-                            && child_states.iter().all(|state| state.is_settled())
-                    }
-                };
-                let child_states: Vec<PlanItemState> = children
-                    .iter()
-                    .filter_map(|child| case.plan_item(child).map(|item| item.state()))
-                    .collect();
-                if child_states.len() == children.len() && done(&child_states) {
+                if self.stage_completion_allowed(case, info, &children)? {
                     qualifying.push(instance_id.clone());
                 }
             }
@@ -510,14 +728,52 @@ impl CaseEngine {
                     case.dispatch_plan_item_event(&instance_id, PlanItemEvent::Complete, at)?;
                 run.observe_all(&emitted, &self.on_part_index);
                 events.extend(emitted);
+                terminal.push(instance_id);
                 progressed = true;
             }
         }
     }
 
+    /// Whether the stage instance may complete now (Table 8.12, see
+    /// [`Self::auto_complete_stages`]).
+    fn stage_completion_allowed(
+        &self,
+        case: &CaseInstance,
+        info: &StageInfo,
+        children: &[PlanItemInstanceId],
+    ) -> Result<bool, EngineError> {
+        if !info.auto_complete {
+            return Ok(!children.is_empty()
+                && children.iter().all(|child| {
+                    case.plan_item(child)
+                        .is_some_and(|item| item.state().is_settled())
+                }));
+        }
+        for child in children {
+            let Some(item) = case.plan_item(child) else {
+                return Ok(false);
+            };
+            let state = item.state();
+            if matches!(
+                state,
+                PlanItemState::Active | PlanItemState::Enabled | PlanItemState::Suspended
+            ) {
+                return Ok(false);
+            }
+            if state.is_settled() {
+                continue;
+            }
+            let definition_id = item.definition_id.clone();
+            if self.is_required(case, &definition_id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Auto-completes the case (Table 8.6 `complete`): when the plan model
-    /// is `auto_complete` and no plan item is `Active`/`Enabled`/`Suspended`,
-    /// the core `complete` transition drives the root stage and mirrors
+    /// is `auto_complete` and no instance blocks completion, the core
+    /// `complete` transition drives the root stage and mirrors
     /// [`CaseEvent::CaseCompleted`].
     fn auto_complete_case(
         &self,
@@ -529,20 +785,41 @@ impl CaseEngine {
         if !self.model.plan_model.auto_complete || case.state() != CaseState::Active {
             return Ok(false);
         }
-        let open = case.plan_items.values().any(|item| {
-            item.parent.is_some()
-                && matches!(
-                    item.state(),
-                    PlanItemState::Active | PlanItemState::Enabled | PlanItemState::Suspended
-                )
-        });
-        if open {
+        if !self.completion_blockers(case)?.is_empty() {
             return Ok(false);
         }
         let emitted = case.transition(CaseTransition::Complete, at)?;
         run.observe_all(&emitted, &self.on_part_index);
         events.extend(emitted);
         Ok(true)
+    }
+
+    /// Instance ids that block case completion (Table 8.6 `complete` +
+    /// §8.6.3): any non-root item that is `Active`/`Enabled`/`Suspended`, or
+    /// that is **required** and not yet settled. Non-required dormant
+    /// (`Available`) items are abandoned.
+    fn completion_blockers(
+        &self,
+        case: &CaseInstance,
+    ) -> Result<Vec<PlanItemInstanceId>, EngineError> {
+        let mut blocking = Vec::new();
+        for item in case.plan_items.values() {
+            if item.parent.is_none() {
+                continue;
+            }
+            let state = item.state();
+            if matches!(
+                state,
+                PlanItemState::Active | PlanItemState::Enabled | PlanItemState::Suspended
+            ) {
+                blocking.push(item.id.clone());
+                continue;
+            }
+            if !state.is_settled() && self.is_required(case, &item.definition_id)? {
+                blocking.push(item.id.clone());
+            }
+        }
+        Ok(blocking)
     }
 
     fn dispatch_item(
@@ -552,10 +829,14 @@ impl CaseEngine {
         event: PlanItemEvent,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
+        terminal: &mut Vec<PlanItemInstanceId>,
     ) -> Result<(), EngineError> {
         self.require_active(case)?;
         let emitted = case.dispatch_plan_item_event(id, event, at)?;
         events.extend(emitted);
+        if matches!(event, PlanItemEvent::Complete | PlanItemEvent::Terminate) {
+            terminal.push(id.clone());
+        }
         Ok(())
     }
 
@@ -565,17 +846,6 @@ impl CaseEngine {
         } else {
             Err(EngineError::CaseNotActive(case.state()))
         }
-    }
-}
-
-/// Whether a criterion is armed for its owner: entry criteria fire only
-/// while the owner is `Available`, exit criteria while it is `Active` (§8.5;
-/// the root stage is `Active` exactly while the case is).
-fn is_armed(instance: &PlanItemInstance, is_exit: bool) -> bool {
-    if is_exit {
-        instance.state() == PlanItemState::Active
-    } else {
-        instance.state() == PlanItemState::Available
     }
 }
 
@@ -596,8 +866,8 @@ mod tests {
     use chrono::TimeZone;
     use cmmn_core::definition::{
         CaseFileItemDefinition, CaseFileModel, CasePlanModel, EventListenerDefinition,
-        MilestoneDefinition, Multiplicity, OnPart, PlanItemDefinition, PlanItemTransition,
-        PlanningMode, Sentry, StageDefinition, TaskDefinition, TaskType,
+        MilestoneDefinition, Multiplicity, OnPart, PlanItemControl, PlanItemDefinition,
+        PlanItemTransition, PlanningMode, Rule, Sentry, StageDefinition, TaskDefinition, TaskType,
     };
     use cmmn_core::expression::{ExpressionError, ExpressionLanguage};
     use cmmn_core::ids::{CaseDefinitionId, CaseFileItemId, CriterionId};
@@ -620,6 +890,35 @@ mod tests {
         }
     }
 
+    /// A rule that always holds (no condition).
+    fn rule_always() -> Rule {
+        Rule { condition: None }
+    }
+
+    /// A rule with a FEEL condition evaluated against the case file.
+    fn rule_feel(source: &str) -> Rule {
+        Rule {
+            condition: Some(Expression::parse(ExpressionLanguage::Feel, source).unwrap()),
+        }
+    }
+
+    fn control_with(
+        repetition: Option<Rule>,
+        mar: Option<Rule>,
+        required: Option<Rule>,
+    ) -> PlanItemControl {
+        PlanItemControl {
+            manual_activation_rule: mar,
+            required_rule: required,
+            repetition_rule: repetition,
+        }
+    }
+
+    fn with_control(mut item: PlanItemDefinition, control: PlanItemControl) -> PlanItemDefinition {
+        item.control = Some(control);
+        item
+    }
+
     fn task(id: &str, entry: &[cmmn_core::definition::Criterion]) -> PlanItemDefinition {
         PlanItemDefinition {
             id: pid(id),
@@ -631,6 +930,7 @@ mod tests {
             }),
             entry_criteria: entry.to_vec(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -650,6 +950,7 @@ mod tests {
             }),
             entry_criteria: Vec::new(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -660,6 +961,7 @@ mod tests {
             kind: PlanItemKind::Milestone(MilestoneDefinition {}),
             entry_criteria: entry.to_vec(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -670,6 +972,7 @@ mod tests {
             kind: PlanItemKind::EventListener(EventListenerDefinition::User),
             entry_criteria: Vec::new(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -1152,12 +1455,12 @@ mod tests {
         for source in ["count(trustees) > 0", "count(Trustees) > 0"] {
             let expression = Expression::parse(ExpressionLanguage::Feel, source).unwrap();
             assert!(
-                evaluate_if_part(&engine.model, &case, &expression).unwrap(),
+                evaluate_expression(&engine.model, &case, &expression).unwrap(),
                 "{source}"
             );
         }
         let negative = Expression::parse(ExpressionLanguage::Feel, "count(trustees) > 2").unwrap();
-        assert!(!evaluate_if_part(&engine.model, &case, &negative).unwrap());
+        assert!(!evaluate_expression(&engine.model, &case, &negative).unwrap());
         assert_eq!(state_of(&case, "identify_trustees"), PlanItemState::Enabled);
     }
 
@@ -1177,5 +1480,881 @@ mod tests {
             .apply(&mut case, CaseAction::CompleteCase, t(1))
             .unwrap_err();
         assert!(matches!(error, EngineError::DefinitionMismatch { .. }));
+    }
+
+    // ------------------------------------------------------------------
+    // ManualActivationRule (Feature 2, §8.6.2 / Table 8.8)
+    // ------------------------------------------------------------------
+
+    /// All instances of a definition.
+    fn instances_of(case: &CaseInstance, name: &str) -> Vec<PlanItemInstanceId> {
+        case.plan_items
+            .values()
+            .filter(|item| item.definition_id == pid(name))
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    /// Instances of a definition currently in `state`.
+    fn instances_in(
+        case: &CaseInstance,
+        name: &str,
+        state: PlanItemState,
+    ) -> Vec<PlanItemInstanceId> {
+        case.plan_items
+            .values()
+            .filter(|item| item.definition_id == pid(name) && item.state() == state)
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn mar_default_true_entry_enables_and_human_start_activates() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_a", "task_t"], false),
+                task("task_a", &[]),
+                task("task_t", &[criterion("crit_t", "sentry_data")]),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("data"), Some(json!("v"))),
+                t(1),
+            )
+            .unwrap();
+        let events = engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(CaseFileItemId::new("data"), Some(json!("v2"))),
+                t(2),
+            )
+            .unwrap();
+        // MAR default TRUE (Table 5.51): the entry fires → `enable`.
+        assert!(events.iter().any(|event| matches!(event,
+            CaseEvent::PlanItemEnabled { definition, .. } if *definition == pid("task_t"))));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+
+        // The human path: manual start from Enabled.
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_t")),
+            t(3),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Active);
+    }
+
+    #[test]
+    fn mar_rule_false_entry_starts_directly() {
+        // §8.6.2: MAR FALSE at the moment the entry fires → the instance
+        // transitions Available → Active (`start`), not Enabled and not a
+        // lingering Available.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_a", "task_t"], false),
+                task("task_a", &[]),
+                with_control(
+                    task("task_t", &[criterion("crit_t", "sentry_data")]),
+                    control_with(None, Some(rule_feel("false")), None),
+                ),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("data"), Some(json!("v"))),
+                t(1),
+            )
+            .unwrap();
+        let events = engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(CaseFileItemId::new("data"), Some(json!("v2"))),
+                t(2),
+            )
+            .unwrap();
+        assert!(sentry_satisfied(&events, "sentry_data", "task_t"));
+        assert!(events.iter().any(|event| matches!(event,
+            CaseEvent::PlanItemStarted { definition, .. } if *definition == pid("task_t"))));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Active);
+    }
+
+    #[test]
+    fn mar_rule_conditions_are_evaluated_at_fire_time() {
+        // Two tasks share one trigger; their MAR conditions read the case
+        // file as it is at the moment the sentry fires.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_manual", "task_auto"], false),
+                with_control(
+                    task("task_manual", &[criterion("crit_m", "sentry_data")]),
+                    control_with(None, Some(rule_feel("config.auto_launch")), None),
+                ),
+                with_control(
+                    task("task_auto", &[criterion("crit_a", "sentry_data")]),
+                    control_with(None, Some(rule_feel("not(config.auto_launch)")), None),
+                ),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("config", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("config")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(
+                    CaseFileItemId::new("config"),
+                    Some(json!({ "auto_launch": true })),
+                ),
+                t(1),
+            )
+            .unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(
+                    CaseFileItemId::new("config"),
+                    Some(json!({ "auto_launch": true })),
+                ),
+                t(2),
+            )
+            .unwrap();
+        assert_eq!(state_of(&case, "task_manual"), PlanItemState::Enabled);
+        assert_eq!(state_of(&case, "task_auto"), PlanItemState::Active);
+    }
+
+    #[test]
+    fn mar_false_unconditional_child_starts_when_its_stage_activates() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["stage_s"], false),
+                stage("stage_s", &["task_c"], false),
+                with_control(
+                    task("task_c", &[]),
+                    control_with(None, Some(rule_feel("false")), None),
+                ),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_c"), PlanItemState::Available);
+
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(1),
+        )
+        .unwrap();
+        // Table 8.7 create semantics: missing entry criterion = TRUE, MAR
+        // FALSE → the child starts right away.
+        assert_eq!(state_of(&case, "task_c"), PlanItemState::Active);
+    }
+
+    #[test]
+    fn human_can_enable_an_available_item_whose_criterion_has_not_fired() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_t"], false),
+                task("task_t", &[criterion("crit_t", "sentry_data")]),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Enable(id_of(c, "task_t")),
+            t(1),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+    }
+
+    // ------------------------------------------------------------------
+    // RequiredRule (Feature 3, §8.6.3 / Table 8.12)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn required_available_child_blocks_stage_and_case_completion() {
+        let engine = CaseEngine::new(definition(
+            true,
+            vec![
+                root(&["stage_s"], true),
+                stage("stage_s", &["task_req"], true),
+                with_control(
+                    task("task_req", &[criterion("crit_req", "sentry_data")]),
+                    control_with(None, None, Some(rule_always())),
+                ),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(1),
+        )
+        .unwrap();
+        // The required child is dormant (Available): it blocks its stage.
+        assert_eq!(state_of(&case, "task_req"), PlanItemState::Available);
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Active);
+        assert_eq!(case.state(), CaseState::Active);
+    }
+
+    #[test]
+    fn required_child_settling_unblocks_completion() {
+        let engine = CaseEngine::new(definition(
+            true,
+            vec![
+                root(&["stage_s"], true),
+                stage("stage_s", &["task_req"], true),
+                with_control(
+                    task("task_req", &[criterion("crit_req", "sentry_data")]),
+                    control_with(None, None, Some(rule_always())),
+                ),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(1),
+        )
+        .unwrap();
+
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("data"), Some(json!("v"))),
+                t(2),
+            )
+            .unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(CaseFileItemId::new("data"), Some(json!("v2"))),
+                t(3),
+            )
+            .unwrap();
+        assert_eq!(state_of(&case, "task_req"), PlanItemState::Enabled);
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_req")),
+            t(4),
+        )
+        .unwrap();
+        let events = act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_req")),
+            t(5),
+        )
+        .unwrap();
+        // The required child is Completed → stage and case complete.
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Completed);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, CaseEvent::CaseCompleted { .. }))
+        );
+        assert_eq!(case.state(), CaseState::Completed);
+    }
+
+    #[test]
+    fn non_required_available_child_is_abandoned() {
+        let engine = CaseEngine::new(definition(
+            true,
+            vec![
+                root(&["stage_s", "task_g"], true),
+                stage("stage_s", &["task_opt"], true),
+                task("task_opt", &[criterion("crit_opt", "sentry_data")]),
+                task("task_g", &[]),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(1),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_g")),
+            t(2),
+        )
+        .unwrap();
+        let events = act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_g")),
+            t(3),
+        )
+        .unwrap();
+        // The never-fired non-required child stays Available (abandoned) and
+        // does not block stage or case completion.
+        assert_eq!(state_of(&case, "task_opt"), PlanItemState::Available);
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Completed);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, CaseEvent::CaseCompleted { .. }))
+        );
+    }
+
+    #[test]
+    fn complete_case_reports_required_blockers() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_req"], false),
+                with_control(
+                    task("task_req", &[criterion("crit_req", "sentry_data")]),
+                    control_with(None, None, Some(rule_always())),
+                ),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        let error = act(&engine, &mut case, |_| CaseAction::CompleteCase, t(1)).unwrap_err();
+        match error {
+            EngineError::Transition(TransitionError::CaseNotCompletable { blocking }) => {
+                assert_eq!(blocking, vec![id_of(&case, "task_req").to_string()]);
+            }
+            other => panic!("expected CaseNotCompletable, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn required_milestone_blocks_case_completion_until_it_occurs() {
+        let engine = CaseEngine::new(definition(
+            true,
+            vec![
+                root(&["task_g", "milestone_m"], true),
+                task("task_g", &[]),
+                with_control(
+                    milestone("milestone_m", &[criterion("crit_m", "sentry_data")]),
+                    control_with(None, None, Some(rule_always())),
+                ),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_g")),
+            t(1),
+        )
+        .unwrap();
+        let _ = act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_g")),
+            t(2),
+        )
+        .unwrap();
+        // Everything else is settled but the required milestone is still
+        // Available: the case must not complete.
+        assert_eq!(state_of(&case, "task_g"), PlanItemState::Completed);
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Available);
+        assert_eq!(case.state(), CaseState::Active);
+    }
+
+    // ------------------------------------------------------------------
+    // RepetitionRule (Feature 4, §8.6.4 / Table 8.8)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn repetition_creates_a_successor_on_complete() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_r"], false),
+                with_control(
+                    task("task_r", &[]),
+                    control_with(Some(rule_always()), None, None),
+                ),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(instances_of(&case, "task_r").len(), 1);
+        assert_eq!(state_of(&case, "task_r"), PlanItemState::Enabled);
+
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_r")),
+            t(1),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_r")),
+            t(2),
+        )
+        .unwrap();
+        // The predecessor is Completed; a fresh successor went through the
+        // ordinary entry flow (MAR default TRUE → Enabled).
+        assert_eq!(instances_of(&case, "task_r").len(), 2);
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Completed).len(),
+            1
+        );
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Enabled).len(),
+            1
+        );
+
+        // Completing the successor repeats again (rule always TRUE).
+        let successor = instances_in(&case, "task_r", PlanItemState::Enabled)[0].clone();
+        engine
+            .apply(&mut case, CaseAction::Start(successor.clone()), t(3))
+            .unwrap();
+        engine
+            .apply(&mut case, CaseAction::Complete(successor), t(4))
+            .unwrap();
+        assert_eq!(instances_of(&case, "task_r").len(), 3);
+    }
+
+    #[test]
+    fn repetition_condition_bounds_the_successor_chain() {
+        // The classic `count(completed_reviews) < 3` pattern: the repetition
+        // rule is re-evaluated against the current case file at every
+        // completion, so the chain terminates.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_r"], false),
+                with_control(
+                    task("task_r", &[]),
+                    control_with(Some(rule_feel("count(reviews) < 3")), None, None),
+                ),
+            ],
+            vec![],
+            vec![cfi_item("reviews")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("reviews"), Some(json!([]))),
+                t(1),
+            )
+            .unwrap();
+
+        for round in 0..3u32 {
+            let id = instances_in(&case, "task_r", PlanItemState::Enabled)[0].clone();
+            engine
+                .apply(&mut case, CaseAction::Start(id), t(2 + round * 3))
+                .unwrap();
+            engine
+                .apply(
+                    &mut case,
+                    CaseAction::CaseFileUpdate(
+                        CaseFileItemId::new("reviews"),
+                        Some(json!(vec!["r"; (round + 1) as usize])),
+                    ),
+                    t(3 + round * 3),
+                )
+                .unwrap();
+            let active = instances_in(&case, "task_r", PlanItemState::Active)[0].clone();
+            engine
+                .apply(&mut case, CaseAction::Complete(active), t(4 + round * 3))
+                .unwrap();
+        }
+        // Three instances total, all completed; the rule (count < 3) now
+        // evaluates FALSE so no fourth successor is created.
+        assert_eq!(instances_of(&case, "task_r").len(), 3);
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Completed).len(),
+            3
+        );
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Enabled).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn no_repetition_no_successor() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![root(&["task_t"], false), task("task_t", &[])],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_t")),
+            t(1),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_t")),
+            t(2),
+        )
+        .unwrap();
+        assert_eq!(instances_of(&case, "task_t").len(), 1);
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Completed);
+    }
+
+    #[test]
+    fn repetition_on_terminate_creates_a_successor() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_r"], false),
+                with_control(
+                    task("task_r", &[]),
+                    control_with(Some(rule_always()), None, None),
+                ),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_r")),
+            t(1),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Terminate(id_of(c, "task_r")),
+            t(2),
+        )
+        .unwrap();
+        // Table 8.8 `terminate` row re-evaluates repetition like `complete`.
+        assert_eq!(instances_of(&case, "task_r").len(), 2);
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Terminated).len(),
+            1
+        );
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Enabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn repetition_with_mar_false_successor_starts_directly() {
+        // §8.6.4: the successor "moves from the Available state to either
+        // Active or Enabled state depending on the ManualActivationRule" —
+        // MAR FALSE → Active.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_r"], false),
+                with_control(
+                    task("task_r", &[]),
+                    control_with(Some(rule_always()), Some(rule_feel("false")), None),
+                ),
+            ],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_r"), PlanItemState::Active);
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_r")),
+            t(1),
+        )
+        .unwrap();
+        assert_eq!(instances_of(&case, "task_r").len(), 2);
+        assert_eq!(
+            instances_in(&case, "task_r", PlanItemState::Active).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn repeated_required_child_blocks_stage_until_settled() {
+        let engine = CaseEngine::new(definition(
+            true,
+            vec![
+                root(&["stage_s"], true),
+                stage("stage_s", &["task_rr"], true),
+                with_control(
+                    task("task_rr", &[]),
+                    control_with(
+                        Some(rule_feel("count(rounds) < 2")),
+                        None,
+                        Some(rule_always()),
+                    ),
+                ),
+            ],
+            vec![],
+            vec![cfi_item("rounds")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(1),
+        )
+        .unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("rounds"), Some(json!([]))),
+                t(2),
+            )
+            .unwrap();
+
+        // First completion → successor; the required successor (Enabled)
+        // keeps the auto-complete stage open.
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_rr")),
+            t(3),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_rr")),
+            t(4),
+        )
+        .unwrap();
+        assert_eq!(instances_of(&case, "task_rr").len(), 2);
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Active);
+
+        // Second and final round: settle the successor, rule turns FALSE.
+        let successor = instances_in(&case, "task_rr", PlanItemState::Enabled)[0].clone();
+        engine
+            .apply(&mut case, CaseAction::Start(successor.clone()), t(5))
+            .unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(
+                    CaseFileItemId::new("rounds"),
+                    Some(json!(["r1", "r2"])),
+                ),
+                t(6),
+            )
+            .unwrap();
+        let events = engine
+            .apply(&mut case, CaseAction::Complete(successor), t(7))
+            .unwrap();
+        assert_eq!(instances_of(&case, "task_rr").len(), 2);
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Completed);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, CaseEvent::CaseCompleted { .. }))
+        );
+    }
+
+    #[test]
+    fn exit_termination_does_not_repeat() {
+        // Table 8.8: only `complete` and `terminate` re-evaluate repetition;
+        // the `exit` row does not.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_x", "listener_l"], false),
+                with_control(
+                    task_with_exit("task_x", &[criterion("crit_exit", "sentry_l")]),
+                    control_with(Some(rule_always()), Some(rule_feel("false")), None),
+                ),
+                user_listener("listener_l"),
+            ],
+            vec![sentry(
+                "sentry_l",
+                vec![on_item("listener_l", PlanItemTransition::Occur)],
+                None,
+            )],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_x"), PlanItemState::Active);
+
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::UserEvent(id_of(c, "listener_l")),
+            t(1),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "task_x"), PlanItemState::Terminated);
+        assert_eq!(instances_of(&case, "task_x").len(), 1);
+    }
+
+    #[test]
+    fn successor_creation_emits_create_observable_for_on_parts() {
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_a", "task_b"], false),
+                with_control(
+                    task("task_a", &[]),
+                    control_with(Some(rule_always()), None, None),
+                ),
+                task("task_b", &[criterion("crit_b", "sentry_created")]),
+            ],
+            vec![sentry(
+                "sentry_created",
+                vec![on_item("task_a", PlanItemTransition::Create)],
+                None,
+            )],
+            vec![],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_b"), PlanItemState::Available);
+
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_a")),
+            t(1),
+        )
+        .unwrap();
+        let events = act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_a")),
+            t(2),
+        )
+        .unwrap();
+        // The successor's `create` is observable: task_b's entry fires.
+        assert!(events.iter().any(|event| matches!(event,
+            CaseEvent::PlanItemCreated { definition, .. } if *definition == pid("task_a"))));
+        assert!(sentry_satisfied(&events, "sentry_created", "task_b"));
+        assert_eq!(state_of(&case, "task_b"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn construction_rejects_invalid_feel_in_rule_condition() {
+        let condition: Expression =
+            serde_json::from_value(json!({ "language": "Feel", "source": "count(reviews) >" }))
+                .unwrap();
+        let error = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_r"], false),
+                with_control(
+                    task("task_r", &[]),
+                    control_with(
+                        Some(Rule {
+                            condition: Some(condition),
+                        }),
+                        None,
+                        None,
+                    ),
+                ),
+            ],
+            vec![],
+            vec![cfi_item("reviews")],
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Expression(ExpressionError::Parse { .. })
+        ));
     }
 }

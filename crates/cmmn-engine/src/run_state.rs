@@ -147,6 +147,9 @@ fn observed_transitions(
         CaseEvent::PlanItemEnabled { definition, .. } => {
             (definition, vec![PlanItemTransition::Enable])
         }
+        CaseEvent::PlanItemCreated { definition, .. } => {
+            (definition, vec![PlanItemTransition::Create])
+        }
         CaseEvent::PlanItemStarted { definition, .. } => (
             definition,
             vec![PlanItemTransition::Start, PlanItemTransition::ManualStart],

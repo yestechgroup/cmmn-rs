@@ -25,4 +25,16 @@ pub enum JsonError {
         #[source]
         source: ExpressionError,
     },
+    /// A plan item rule condition could not be rehydrated into a FEEL AST.
+    #[error("cannot rehydrate {rule} of plan item `{plan_item_id}`: {source}")]
+    RuleExpression {
+        /// The plan item whose rule failed to parse.
+        plan_item_id: String,
+        /// The rule name (`manual_activation_rule`, `required_rule`, or
+        /// `repetition_rule`).
+        rule: &'static str,
+        /// The underlying expression error.
+        #[source]
+        source: ExpressionError,
+    },
 }

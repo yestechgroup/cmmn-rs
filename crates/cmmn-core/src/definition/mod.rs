@@ -18,7 +18,9 @@ pub use crate::definition::case_file::{
 pub use crate::definition::event_listener::EventListenerDefinition;
 pub use crate::definition::milestone::MilestoneDefinition;
 pub use crate::definition::plan::CasePlanModel;
-pub use crate::definition::plan_item::{Criterion, PlanItemDefinition, PlanItemKind};
+pub use crate::definition::plan_item::{
+    Criterion, PlanItemControl, PlanItemDefinition, PlanItemKind, Rule,
+};
 pub use crate::definition::role::Role;
 pub use crate::definition::sentry::{CaseFileItemTransition, OnPart, PlanItemTransition, Sentry};
 pub use crate::definition::stage::StageDefinition;
@@ -104,5 +106,27 @@ pub enum DefinitionError {
         plan_item_id: String,
         /// The missing role identifier.
         role_id: String,
+    },
+    /// A plan item carries a rule that the spec forbids for its kind
+    /// (Table 5.51/5.55: no rules at all on event listeners, no
+    /// manual-activation rule on milestones).
+    #[error("plan item `{plan_item_id}` must not carry a {rule} (Table 5.51/5.55)")]
+    ForbiddenRule {
+        /// The plan item holding the forbidden rule.
+        plan_item_id: String,
+        /// The forbidden rule name (`manual_activation_rule`, `required_rule`,
+        /// or `repetition_rule`).
+        rule: &'static str,
+    },
+    /// A plan item has a repetition rule but its entry criteria all reference
+    /// sentries without on-parts (Table 5.51: a repeated plan item MUST have
+    /// either an entry criterion referring to a sentry with at least one
+    /// on-part, or no entry criteria at all).
+    #[error(
+        "plan item `{plan_item_id}` has a repetition rule but no entry criterion with an on-part sentry"
+    )]
+    RepetitionRuleNeedsOnPartEntry {
+        /// The plan item violating the repetition-rule constraint.
+        plan_item_id: String,
     },
 }

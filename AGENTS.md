@@ -26,6 +26,8 @@ Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatti
 - `ParentTerminate`/`ParentComplete` do not exist (XSD has 17 `PlanItemTransition` values; parent termination arrives as `exit`/`terminate`).
 - Milestone states: Available/Suspended/Completed/Terminated only — no InProgress.
 - `suspend` is legal from Active only; ManualActivationRule defaults to TRUE (entry criteria enable tasks, humans start them).
+- ManualActivationRule FALSE means **auto-`start`** (entry fires → Available → Active, Table 8.8), NOT "item stays Available" — a natural but wrong reading; only a *not-yet-fired* criterion leaves an item Available for a human `enable`.
+- Repetition on `complete`/`terminate` applies only to Stage/Task **without entry criteria** (Table 8.8); `exit` never repeats, and entry-criterion-driven repetition (§8.6.4 first path, incl. milestones) is deferred — see DESIGN.md "Behavior rules".
 - Entry/exit criteria are `Criterion` elements that *reference* sentries; sentries live flat in `CasePlanModel`.
 
 State changes must go through guarded `transition()` methods (state fields are private); never mutate states directly. Propagation/cascade semantics follow spec Table 8.9 and are implemented in `CaseInstance::dispatch_plan_item_event`.

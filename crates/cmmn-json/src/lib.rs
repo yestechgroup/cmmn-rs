@@ -69,13 +69,16 @@ pub fn parse_case_definition(json: &str) -> Result<CaseDefinition, JsonError> {
     Ok(def)
 }
 
-/// Restores the in-memory FEEL ASTs of every sentry if-part.
+/// Restores the in-memory FEEL ASTs of every sentry if-part and plan item
+/// rule condition.
 ///
 /// Serialization skips the eagerly parsed AST of an
 /// [`Expression`](cmmn_core::expression::Expression), so a deserialized
-/// definition carries if-parts with no AST. This walks every sentry in the
-/// plan model and re-parses each if-part via
-/// [`Expression::parse`](cmmn_core::expression::Expression::parse),
+/// definition carries if-parts and rule conditions with no AST. This walks
+/// every sentry in the plan model and every rule in the plan items'
+/// [`PlanItemControl`](cmmn_core::definition::PlanItemControl)s, re-parsing
+/// each via
+/// [`Expression::parse`](cmmn_core::expression::Expression::parse) and
 /// failing on FEEL syntax errors. The case file model carries no
 /// expressions and needs no rehydration.
 pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonError> {
@@ -89,6 +92,33 @@ pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonErr
                     }
                 })?;
             *if_part = reparsed;
+        }
+    }
+    for item in def.plan_model.plan_items.values_mut() {
+        let Some(control) = &mut item.control else {
+            continue;
+        };
+        for (rule, name) in [
+            (
+                &mut control.manual_activation_rule,
+                "manual_activation_rule",
+            ),
+            (&mut control.required_rule, "required_rule"),
+            (&mut control.repetition_rule, "repetition_rule"),
+        ] {
+            let Some(rule) = rule else {
+                continue;
+            };
+            let Some(condition) = &mut rule.condition else {
+                continue;
+            };
+            let reparsed = Expression::parse(condition.language, condition.source.clone())
+                .map_err(|source| JsonError::RuleExpression {
+                    plan_item_id: item.id.to_string(),
+                    rule: name,
+                    source,
+                })?;
+            *condition = reparsed;
         }
     }
     Ok(())
@@ -229,6 +259,7 @@ mod tests {
                     sentry_ref: SentryId::new("sentry_ghost"),
                 }],
                 exit_criteria: Vec::new(),
+                control: None,
             },
         );
 
@@ -267,6 +298,7 @@ mod tests {
             }),
             entry_criteria: vec![],
             exit_criteria: vec![],
+            control: None,
         };
         CaseDefinition {
             id: CaseDefinitionId::new("case_1"),

@@ -45,12 +45,62 @@ cmmn-json (JSON IR boundary)      →  cmmn-core (definitions, runtime, events) 
 - Milestones, stage entry/exit criteria, auto-complete
 - Case lifecycle: Active → (Completed | Terminated | Suspended)
 - Basic structural validation at model load
+- Item controls (Table 5.51): ManualActivationRule, RequiredRule,
+  RepetitionRule — stored in cmmn-core, evaluated in cmmn-engine (see below)
+
+## Behavior rules (M2: ManualActivation / Required / Repetition)
+
+`PlanItemDefinition.control: Option<PlanItemControl>` carries the three rules
+(`Rule { condition: Option<Expression> }`; condition-less rule = always TRUE).
+The root case plan needs no extra field: the XSD `casePlanModel` is a `tStage`
+whose controls ride on its `planItem` wrapper, and in this IR the root stage
+*is* a `PlanItemDefinition` entry of the plan model. Core only stores rules and
+validates applicability (Table 5.51/5.55: no rules on event listeners, no MAR
+on milestones, repetition needs an on-part entry sentry or no entry criteria);
+the ENGINE evaluates them against the case-file FEEL scope.
+
+- **Rule values are evaluated at decision time** (with the case file as it is
+  at that moment), not captured at `create` and maintained (Table 8.8 says
+  "SHOULD be maintained"): the engine keeps no per-instance mutable state, so
+  decisions must stay derivable from definition + history + case file. For
+  monotone conditions both readings agree.
+- **ManualActivationRule** (§8.6.2, Table 8.8): at the moment an entry
+  criterion fires — or Table 8.7's missing-entry-criterion TRUE — MAR TRUE
+  dispatches `enable` (wait in `Enabled` for a human), MAR **FALSE dispatches
+  `start`** (auto-activate to `Active`). One decision point shared by the
+  sentry-firing and stage-activation phases. Milestones/listeners ignore MAR
+  (`occur` regardless). Defaults: absent rule = TRUE (Table 5.51).
+- **RequiredRule** (§8.6.3, Table 8.12): an instance whose RequiredRule
+  evaluates TRUE must be settled (`Disabled`/`Completed`/`Terminated`/
+  `Failed`) before its stage completes; stage `auto_complete = true` also
+  still requires no `Active` child (plus the M1 refinement of blocking on
+  `Enabled`/`Suspended`); non-required dormant `Available` items are
+  abandoned. Case completion (auto and worker-requested) uses the same
+  required-aware blocker set; `CompleteCase` reports blockers as
+  `CaseNotCompletable`. Default: FALSE.
+- **RepetitionRule** (§8.6.4, Table 8.8): for Stage/Task definitions with NO
+  entry criteria, reaching `Completed` via `complete`/`terminate` re-evaluates
+  the rule and creates a fresh `Available` successor (new
+  `PlanItemInstanceId`, `PlanItemCreated` event — observable as the `create`
+  standard event). The successor then goes through the ordinary
+  activation/entry flow (MAR decides `Enabled` vs `Active`). Default: FALSE.
+  Eligibility is tracked at the dispatch sites (worker/auto completes and
+  terminates), so `exit` never repeats per the spec's `exit` row, and
+  replay needs no extra state. The repetition rule is re-evaluated with the
+  current case file, so case-file-bounded conditions (`count(x) < 3`)
+  terminate the chain; the quiescence cap still guards pathological
+  definitions (e.g. an always-true repeated auto-complete empty stage).
+- **Deferred (needs per-instance criterion consumption + arming windows in
+  the replay model):** entry-criterion-driven repetition (§8.6.4's first
+  path, incl. milestone repetition) — with today's definition-level one-shot
+  consumption, a successor's entry criterion could fire at most once ever,
+  and global on-part accumulation would fire it on stale occurrences.
 
 ## Deferred (M2+)
 
 - Discretionary plan items + planning tables
 - Parameter mapping / binding, process & case task implementations, decision tasks (DMN)
-- Repetition / required / manual-activation rules
+- Entry-criterion-driven / milestone repetition (see above)
 - `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
 - Persistence/backends (the event log is the seam)
 
@@ -66,18 +116,21 @@ cmmn-json (JSON IR boundary)      →  cmmn-core (definitions, runtime, events) 
 ## Engine (M1 event-driven layer, cmmn-engine)
 
 `CaseEngine` owns a validated `CaseDefinition` with eagerly parsed sentry
-if-parts (invalid FEEL fails construction) and precomputed reverse indexes
-(watched source → on-parts; sentry → criteria). `start()` / `apply(case,
-action, at)` translate a `CaseAction` into guarded core transitions, then run
-a quiescence loop (safety cap 10,000 passes → `DidNotQuiesce`):
+if-parts and rule conditions (invalid FEEL fails construction) and
+precomputed reverse indexes (watched source → on-parts; sentry → criteria).
+`start()` / `apply(case, action, at)` translate a `CaseAction` into guarded
+core transitions, then run a quiescence loop (safety cap 10,000 passes →
+`DidNotQuiesce`):
 
 1. sentry evaluation until a full scan fires nothing (cascades settle within
    the phase),
-2. activation: unconditional Stage/Task children of stages started during
-   this apply are enabled (Table 8.7: missing entry criterion = TRUE, MAR
-   default TRUE → `enable`),
-3. nested-stage auto-completion (Table 8.12),
-4. case auto-completion via the core `complete` transition.
+2. activation: unconditional Stage/Task children of every Active stage
+   (including the root and repetition successors) get the entry decision
+   (Table 8.7: missing entry criterion = TRUE, MAR → `enable`/`start`),
+3. repetition successors for instances that completed/terminated this apply
+   (Table 8.8, see "Behavior rules" above),
+4. nested-stage auto-completion (Table 8.12, required-aware),
+5. case auto-completion via the core `complete` transition.
 
 - **Sentry state = replay, no engine-side run state.** The engine is
   stateless w.r.t. instances: at the start of every apply, on-part
@@ -92,28 +145,35 @@ a quiescence loop (safety cap 10,000 passes → `DidNotQuiesce`):
   root stage is `Active` exactly while the case is). On-part occurrences
   accumulate globally — replay cannot reconstruct per-event arming windows.
 - **§8.2 defaults implemented** (spec-notes): (1) a FALSE if-part does *not*
-  reset accumulation — fully accumulated, unconsumed, armed criteria
-  re-evaluate every pass, so later case-file data can fire them (§8.2.1);
-  (2) no buffering while disarmed at the criterion level (§8.2.2,
-  spec-literal), modulo the global accumulation above; (3) MAR default TRUE
-  — entry-criterion fires dispatch `enable` (Stage/Task) / `occur`
-  (Milestone/EventListener), so sentry-gated items wait in `Enabled` for a
-  human `Start`; exit-criterion fires dispatch `exit`.
+   reset accumulation — fully accumulated, unconsumed, armed criteria
+   re-evaluate every pass, so later case-file data can fire them (§8.2.1);
+   (2) no buffering while disarmed at the criterion level (§8.2.2,
+   spec-literal), modulo the global accumulation above; (3) MAR default TRUE
+   — entry-criterion fires dispatch `enable`/`start` per the rule
+   (Stage/Task) or `occur` (Milestone/EventListener); exit-criterion fires
+   dispatch `exit`.
 - **Replay approximation:** `PlanItemStarted/Terminated/Suspended/Resumed`
-  history events map to both of their paired standard events
-  (`Start|ManualStart`, `Terminate|Exit`, `Suspend|ParentSuspend`,
-  `Resume|ParentResume`) because the domain events do not distinguish them.
+   history events map to both of their paired standard events
+   (`Start|ManualStart`, `Terminate|Exit`, `Suspend|ParentSuspend`,
+   `Resume|ParentResume`) because the domain events do not distinguish them.
+   This is why repetition eligibility (which must separate `terminate` from
+   `exit`) is tracked at the dispatch sites instead of from
+   `PlanItemTerminated` events. `PlanItemCreated` is exact: it maps only to
+   `create`.
 - **Case file → FEEL scope:** every case file item is exposed under both its
-  definition id and its name (`trustees` *and* `Trustees`), children merged
-  into parent object values, arrays passed through for multi-multiplicity
-  items; `count(trustees) > 0` evaluates against update payloads (unit-test
-  pinned). Case file items start in Ø — `Create` before `Update`.
+   definition id and its name (`trustees` *and* `Trustees`), children merged
+   into parent object values, arrays passed through for multi-multiplicity
+   items; `count(trustees) > 0` evaluates against update payloads (unit-test
+   pinned). Case file items start in Ø — `Create` before `Update`. The same
+   scope evaluates plan item rule conditions (MAR/required/repetition).
 - **Auto-completion:** nested `Active` stage with `auto_complete = true`
-  completes when no child is `Active`/`Enabled`/`Suspended` (dormant
-  `Available` children are abandoned; the spec-literal "no Active children"
-  reading would complete a freshly started stage instantly, so M1 blocks on
-  `Enabled`); with `auto_complete = false` when all children are settled.
-  The case completes when the plan model is `auto_complete` and no item is
-  `Active`/`Enabled`/`Suspended` (matching the core `complete` guard).
+   completes when no child is `Active`/`Enabled`/`Suspended` AND every
+   required child is settled (dormant non-required `Available` children are
+   abandoned; the spec-literal "no Active children" reading would complete a
+   freshly started stage instantly, so M1 blocks on `Enabled`); with
+   `auto_complete = false` when all children are settled.
+   The case completes when the plan model is `auto_complete` and the
+   required-aware blocker set is empty (matching the core `complete` guard
+   plus the RequiredRule refinement, §8.6.3).
 - **Build config note:** `serde`/`serde_json` were added to cmmn-engine
   dependencies because `CaseAction` carries `Option<serde_json::Value>`.

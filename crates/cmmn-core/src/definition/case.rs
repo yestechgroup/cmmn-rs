@@ -30,12 +30,14 @@ impl CaseDefinition {
     ///
     /// Checks the case plan root, stage child references, acyclicity of the
     /// stage and case file hierarchies, criterion/sentry references, sentry
-    /// on-part references, and task role references.
+    /// on-part references, task role references, and rule applicability
+    /// (Table 5.51/5.55).
     pub fn validate(&self) -> Result<(), DefinitionError> {
         self.validate_plan()?;
         self.validate_sentries()?;
         self.validate_case_file()?;
         self.validate_roles()?;
+        self.validate_rules()?;
         Ok(())
     }
 
@@ -196,6 +198,57 @@ impl CaseDefinition {
         }
         Ok(())
     }
+
+    /// Validates rule applicability per plan item kind (Table 5.51/5.55):
+    /// event listeners carry no rules, milestones no manual-activation rule,
+    /// and a repetition rule requires an entry criterion with an on-part
+    /// sentry or no entry criteria at all.
+    fn validate_rules(&self) -> Result<(), DefinitionError> {
+        for (item_id, item) in &self.plan_model.plan_items {
+            let Some(control) = &item.control else {
+                continue;
+            };
+            if control.is_empty() {
+                continue;
+            }
+            if matches!(item.kind, PlanItemKind::EventListener(_)) {
+                for (rule, name) in [
+                    (&control.manual_activation_rule, "manual_activation_rule"),
+                    (&control.required_rule, "required_rule"),
+                    (&control.repetition_rule, "repetition_rule"),
+                ] {
+                    if rule.is_some() {
+                        return Err(DefinitionError::ForbiddenRule {
+                            plan_item_id: item_id.to_string(),
+                            rule: name,
+                        });
+                    }
+                }
+            }
+            if control.manual_activation_rule.is_some()
+                && matches!(item.kind, PlanItemKind::Milestone(_))
+            {
+                return Err(DefinitionError::ForbiddenRule {
+                    plan_item_id: item_id.to_string(),
+                    rule: "manual_activation_rule",
+                });
+            }
+            if control.repetition_rule.is_some() && !item.entry_criteria.is_empty() {
+                let has_on_part_entry = item.entry_criteria.iter().any(|criterion| {
+                    self.plan_model
+                        .sentries
+                        .get(&criterion.sentry_ref)
+                        .is_some_and(|sentry| !sentry.on_parts.is_empty())
+                });
+                if !has_on_part_entry {
+                    return Err(DefinitionError::RepetitionRuleNeedsOnPartEntry {
+                        plan_item_id: item_id.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Formats the cycle segment of `path` starting at `start` (inclusive),
@@ -209,6 +262,7 @@ fn cycle_path<T: std::fmt::Display + PartialEq>(path: &[T], start: &T) -> Vec<St
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use crate::definition::CaseDefinition;
     use crate::definition::case_file::{CaseFileItemDefinition, CaseFileModel, Multiplicity};
     use crate::definition::milestone::MilestoneDefinition;
@@ -236,6 +290,7 @@ pub(crate) mod test_support {
             }),
             entry_criteria: Vec::new(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -253,6 +308,7 @@ pub(crate) mod test_support {
             }),
             entry_criteria: Vec::new(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -268,6 +324,7 @@ pub(crate) mod test_support {
             kind: PlanItemKind::Milestone(MilestoneDefinition {}),
             entry_criteria: vec![criterion(criterion_id, sentry_id)],
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -340,11 +397,15 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::test_support::*;
     use super::*;
     use crate::definition::sentry::{CaseFileItemTransition, PlanItemTransition, Sentry};
-    use crate::definition::{CaseFileItemDefinition, Multiplicity};
+    use crate::definition::{
+        CaseFileItemDefinition, EventListenerDefinition, Multiplicity, PlanItemControl, Rule,
+    };
+    use crate::expression::{Expression, ExpressionLanguage};
     use crate::ids::SentryId;
 
     #[test]
@@ -556,6 +617,121 @@ mod tests {
                 role_id: "ghost".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn rejects_manual_activation_rule_on_milestone() {
+        let mut case = good_case();
+        let mut milestone = milestone_item("milestone_1", "crit_1", "sentry_1");
+        milestone.control = Some(PlanItemControl {
+            manual_activation_rule: Some(Rule { condition: None }),
+            ..Default::default()
+        });
+        case.plan_model
+            .plan_items
+            .insert(milestone.id.clone(), milestone);
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::ForbiddenRule {
+                plan_item_id: "milestone_1".to_owned(),
+                rule: "manual_activation_rule",
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_any_rule_on_event_listener() {
+        for (rule, name) in [
+            (
+                PlanItemControl {
+                    manual_activation_rule: Some(Rule { condition: None }),
+                    ..Default::default()
+                },
+                "manual_activation_rule",
+            ),
+            (
+                PlanItemControl {
+                    required_rule: Some(Rule { condition: None }),
+                    ..Default::default()
+                },
+                "required_rule",
+            ),
+            (
+                PlanItemControl {
+                    repetition_rule: Some(Rule { condition: None }),
+                    ..Default::default()
+                },
+                "repetition_rule",
+            ),
+        ] {
+            let mut case = good_case();
+            let mut listener = task_item("listener_1");
+            listener.id = PlanItemDefinitionId::new("listener_1");
+            listener.kind = PlanItemKind::EventListener(EventListenerDefinition::User);
+            listener.control = Some(rule);
+            case.plan_model
+                .plan_items
+                .insert(listener.id.clone(), listener);
+            assert_eq!(
+                case.validate(),
+                Err(DefinitionError::ForbiddenRule {
+                    plan_item_id: "listener_1".to_owned(),
+                    rule: name,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_repetition_rule_without_on_part_entry_sentry() {
+        let mut case = good_case();
+        // `sentry_1` has one on-part, so attaching repetition via it is legal;
+        // the violation is an entry criterion whose sentry has no on-parts.
+        case.plan_model.sentries.insert(
+            SentryId::new("sentry_if_only"),
+            Sentry {
+                id: SentryId::new("sentry_if_only"),
+                on_parts: Vec::new(),
+                if_part: Some(Expression::parse(ExpressionLanguage::Feel, "true").unwrap()),
+            },
+        );
+        let mut task = task_item("task_1");
+        task.entry_criteria = vec![criterion("crit_if_only", "sentry_if_only")];
+        task.control = Some(PlanItemControl {
+            repetition_rule: Some(Rule { condition: None }),
+            ..Default::default()
+        });
+        case.plan_model.plan_items.insert(task.id.clone(), task);
+        assert_eq!(
+            case.validate(),
+            Err(DefinitionError::RepetitionRuleNeedsOnPartEntry {
+                plan_item_id: "task_1".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_repetition_rule_with_on_part_entry_or_without_entry_criteria() {
+        // With an entry criterion whose sentry has an on-part: legal.
+        let mut case = good_case();
+        let mut task = task_item("task_1");
+        task.entry_criteria = vec![criterion("crit_on_part", "sentry_1")];
+        task.control = Some(PlanItemControl {
+            repetition_rule: Some(Rule { condition: None }),
+            ..Default::default()
+        });
+        case.plan_model.plan_items.insert(task.id.clone(), task);
+        assert_eq!(case.validate(), Ok(()));
+
+        // With no entry criteria at all: legal.
+        let mut case = good_case();
+        let mut task = task_item("task_1");
+        task.control = Some(PlanItemControl {
+            repetition_rule: Some(Rule { condition: None }),
+            ..Default::default()
+        });
+        case.plan_model.plan_items.insert(task.id.clone(), task);
+        assert_eq!(case.validate(), Ok(()));
     }
 
     #[test]

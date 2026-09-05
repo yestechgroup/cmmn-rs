@@ -50,22 +50,17 @@ pub struct CaseInstance {
 
 impl CaseInstance {
     /// Starts a case: instantiates every plan item definition and case file
-    /// item definition, puts the outermost stage directly into `Active`
-    /// (Table 8.6 `create`), and applies the immediate entry decision to the
-    /// root stage's direct children.
+    /// item definition and puts the outermost stage directly into `Active`
+    /// (Table 8.6 `create`).
     ///
-    /// Descendants of nested stages are instantiated as `Available` records up
-    /// front but stay dormant until the engine activates their enclosing
-    /// stage, so sentry arming remains the engine's concern.
-    ///
-    /// Immediate entry decision (Table 8.7): a missing entry criterion is
-    /// considered TRUE, and the ManualActivationRule defaults to TRUE
-    /// (§8.6.2/Table 5.51 — spec-literal, M1 has no rule expressions), so a
-    /// direct root child Stage/Task without entry criteria moves to `Enabled`
-    /// right away. Milestones and event listeners are excluded: a milestone's
-    /// immediate-achievement behavior for missing sentries is spec-silent, and
-    /// event listeners must not have entry criteria (Table 5.24) — their
-    /// trigger is the event itself.
+    /// The root stage's direct children are instantiated as `Available`
+    /// records; the *entry decision* (Table 8.7: missing entry criterion =
+    /// TRUE, §8.6.2: ManualActivationRule picks `enable` vs `start`) is left
+    /// to the engine's quiescence loop, because rule expressions are
+    /// evaluated against the case file by `cmmn-engine` — core stays
+    /// evaluation-agnostic. The same applies to deeper descendants, which
+    /// stay dormant until the engine activates their enclosing stage, so
+    /// sentry arming remains the engine's concern.
     pub fn start(definition: &CaseDefinition, case_id: CaseId, at: DateTime<Utc>) -> Self {
         let mut case_file = CaseFile::new();
         for definition_id in definition.case_file_model.items.keys() {
@@ -137,30 +132,56 @@ impl CaseInstance {
             }],
             at,
         );
-
-        let direct_children: Vec<PlanItemInstanceId> = case
-            .root_instance_id()
-            .map(|root| case.children_of(&root))
-            .unwrap_or_default();
-        for child_id in direct_children {
-            let Some(instance) = case.plan_items.get(&child_id) else {
-                continue;
-            };
-            let Some(item) = definition
-                .plan_model
-                .plan_items
-                .get(&instance.definition_id)
-            else {
-                continue;
-            };
-            if !item.entry_criteria.is_empty()
-                || kind_class(&item.kind) != PlanItemKindClass::StageTask
-            {
-                continue;
-            }
-            let _ = case.dispatch_plan_item_event(&child_id, PlanItemEvent::Enable, at);
-        }
         case
+    }
+
+    /// Creates a fresh instance (`Available`) of `definition_id` under the
+    /// stage instance `parent`, recording a
+    /// [`CaseEvent::PlanItemCreated`].
+    ///
+    /// The engine uses this to instantiate a repetition successor (Table 8.8
+    /// `complete`/`terminate` rows). The successor's entry/MAR decision is
+    /// then applied by the engine's activation phase like any other dormant
+    /// child. Requires an active case; the definition and the parent
+    /// instance must exist.
+    pub fn create_plan_item_instance(
+        &mut self,
+        definition: &CaseDefinition,
+        definition_id: &PlanItemDefinitionId,
+        parent: &PlanItemInstanceId,
+        at: DateTime<Utc>,
+    ) -> Result<(PlanItemInstanceId, Vec<CaseEvent>), TransitionError> {
+        if self.state != CaseState::Active {
+            return Err(TransitionError::CaseNotActive {
+                current: format!("{:?}", self.state),
+            });
+        }
+        let Some(item) = definition.plan_model.plan_items.get(definition_id) else {
+            return Err(TransitionError::UnknownInstance {
+                id: definition_id.to_string(),
+            });
+        };
+        if !self.plan_items.contains_key(parent) {
+            return Err(TransitionError::UnknownInstance {
+                id: parent.to_string(),
+            });
+        }
+        let instance = PlanItemInstance::new(
+            PlanItemInstanceId::new(new_uuid()),
+            definition_id.clone(),
+            Some(parent.clone()),
+            kind_class(&item.kind),
+            at,
+        );
+        let instance_id = instance.id.clone();
+        self.plan_items.insert(instance_id.clone(), instance);
+        let events = vec![CaseEvent::PlanItemCreated {
+            case_id: self.id.clone(),
+            item: instance_id.clone(),
+            definition: definition_id.clone(),
+        }];
+        self.record(events.clone(), at);
+        Ok((instance_id, events))
     }
 
     /// The current case state.
@@ -638,6 +659,7 @@ fn kind_class(kind: &PlanItemKind) -> PlanItemKindClass {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::definition::{
@@ -685,6 +707,7 @@ mod tests {
                 })
                 .collect(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -707,6 +730,7 @@ mod tests {
                 })
                 .collect(),
             exit_criteria: Vec::new(),
+            control: None,
         }
     }
 
@@ -767,6 +791,7 @@ mod tests {
                     sentry_ref: SentryId::new("sentry_m"),
                 }],
                 exit_criteria: Vec::new(),
+                control: None,
             },
         );
         plan_items.insert(
@@ -777,6 +802,7 @@ mod tests {
                 kind: PlanItemKind::EventListener(EventListenerDefinition::User),
                 entry_criteria: Vec::new(),
                 exit_criteria: Vec::new(),
+                control: None,
             },
         );
 
@@ -829,27 +855,27 @@ mod tests {
     }
 
     #[test]
-    fn start_activates_case_and_enables_unconditional_root_children() {
+    fn start_activates_case_and_leaves_entry_decision_to_the_engine() {
         let (case, ids) = started_case();
         assert_eq!(case.state(), CaseState::Active);
         assert_eq!(state_of(&case, &ids, "root"), PlanItemState::Active);
-        // Missing entry criterion = TRUE (Table 8.7) + MAR default TRUE
-        // (§8.6.2): the root's unconditional task waits in Enabled...
-        assert_eq!(state_of(&case, &ids, "task_a"), PlanItemState::Enabled);
-        // ...while sentry-gated items stay Available.
-        assert_eq!(state_of(&case, &ids, "task_b"), PlanItemState::Available);
-        assert_eq!(state_of(&case, &ids, "stage_in"), PlanItemState::Available);
-        // Deeper descendants stay dormant even without entry criteria.
-        assert_eq!(state_of(&case, &ids, "task_c"), PlanItemState::Available);
-        // Milestones/listeners wait for their trigger regardless.
-        assert_eq!(
-            state_of(&case, &ids, "milestone_m"),
-            PlanItemState::Available
-        );
-        assert_eq!(
-            state_of(&case, &ids, "listener_l"),
-            PlanItemState::Available
-        );
+        // Core start instantiates all items; the entry decision (missing
+        // entry criterion = TRUE + ManualActivationRule, Table 8.7/§8.6.2)
+        // is the engine's job since rule evaluation needs the case file.
+        for name in [
+            "task_a",
+            "task_b",
+            "stage_in",
+            "task_c",
+            "milestone_m",
+            "listener_l",
+        ] {
+            assert_eq!(
+                state_of(&case, &ids, name),
+                PlanItemState::Available,
+                "{name}"
+            );
+        }
 
         assert_eq!(case.history[0].sequence, 0);
         assert_eq!(
@@ -858,14 +884,7 @@ mod tests {
                 case_id: CaseId::new("case_1")
             }
         );
-        assert_eq!(
-            case.history[1].event,
-            CaseEvent::PlanItemEnabled {
-                case_id: CaseId::new("case_1"),
-                item: ids["task_a"].clone(),
-                definition: PlanItemDefinitionId::new("task_a"),
-            }
-        );
+        assert_eq!(case.history.len(), 1);
 
         let doc = case
             .case_file
@@ -875,9 +894,77 @@ mod tests {
     }
 
     #[test]
+    fn create_plan_item_instance_makes_an_available_successor() {
+        let (mut case, ids) = started_case();
+        let (successor, events) = case
+            .create_plan_item_instance(
+                &definition(),
+                &PlanItemDefinitionId::new("task_a"),
+                &ids["root"],
+                t(1),
+            )
+            .unwrap();
+        assert_eq!(
+            case.plan_item(&successor).unwrap().state(),
+            PlanItemState::Available
+        );
+        assert_eq!(
+            case.plan_item(&successor).unwrap().parent,
+            Some(ids["root"].clone())
+        );
+        assert_eq!(
+            events,
+            vec![CaseEvent::PlanItemCreated {
+                case_id: CaseId::new("case_1"),
+                item: successor.clone(),
+                definition: PlanItemDefinitionId::new("task_a"),
+            }]
+        );
+        assert_eq!(
+            case.history.last().unwrap().event,
+            CaseEvent::PlanItemCreated {
+                case_id: CaseId::new("case_1"),
+                item: successor.clone(),
+                definition: PlanItemDefinitionId::new("task_a"),
+            }
+        );
+
+        // Unknown definition or parent is rejected.
+        assert_eq!(
+            case.create_plan_item_instance(
+                &definition(),
+                &PlanItemDefinitionId::new("ghost"),
+                &ids["root"],
+                t(2)
+            ),
+            Err(TransitionError::UnknownInstance {
+                id: "ghost".to_owned()
+            })
+        );
+        assert_eq!(
+            case.create_plan_item_instance(
+                &definition(),
+                &PlanItemDefinitionId::new("task_a"),
+                &PlanItemInstanceId::new("ghost"),
+                t(2)
+            ),
+            Err(TransitionError::UnknownInstance {
+                id: "ghost".to_owned()
+            })
+        );
+
+        // Creation requires an active case.
+        case.transition(CaseTransition::Suspend, t(3)).unwrap();
+        assert!(matches!(
+            case.create_plan_item_instance(&definition(), &PlanItemDefinitionId::new("task_a"), &ids["root"], t(4)),
+            Err(TransitionError::CaseNotActive { current }) if current == "Suspended"
+        ));
+    }
+
+    #[test]
     fn case_suspend_resume_cascades_and_restores_pre_suspend_states() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         assert_eq!(state_of(&case, &ids, "task_a"), PlanItemState::Active);
 
@@ -922,7 +1009,7 @@ mod tests {
     #[test]
     fn worker_suspended_child_returns_to_its_pre_suspend_state_on_case_resume() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Suspend, t(2))
             .unwrap();
@@ -940,7 +1027,7 @@ mod tests {
     #[test]
     fn case_terminate_cascades_recursively_and_terminal_children_absorb() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Complete, t(2))
             .unwrap();
@@ -976,7 +1063,12 @@ mod tests {
     #[test]
     fn complete_is_blocked_while_items_are_open() {
         let (mut case, ids) = started_case();
-        let err = case.transition(CaseTransition::Complete, t(1)).unwrap_err();
+        // Core-complete blocks on Active/Enabled/Suspended items; dormant
+        // Available items are abandoned here — the RequiredRule refinement
+        // (required-Available blocks) is the engine's concern.
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
+            .unwrap();
+        let err = case.transition(CaseTransition::Complete, t(2)).unwrap_err();
         assert_eq!(
             err,
             TransitionError::CaseNotCompletable {
@@ -989,7 +1081,7 @@ mod tests {
     #[test]
     fn case_completes_when_nothing_is_open_and_reactivates() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Complete, t(2))
             .unwrap();
@@ -1022,13 +1114,16 @@ mod tests {
         case.transition(CaseTransition::Reactivate, t(2)).unwrap();
         assert_eq!(case.state(), CaseState::Active);
         assert_eq!(state_of(&case, &ids, "root"), PlanItemState::Active);
-        assert_eq!(state_of(&case, &ids, "task_a"), PlanItemState::Enabled);
+        // The dormant child returns to Available: it was suspended from
+        // Available (the entry decision is engine-owned) and parentResume
+        // restores the pre-suspend state (Table 8.9 note 2).
+        assert_eq!(state_of(&case, &ids, "task_a"), PlanItemState::Available);
     }
 
     #[test]
     fn case_fault_fails_case_and_root_and_reactivates() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         // Fault the root stage; the case mirrors it (§8.4.1 fault row).
         case.dispatch_plan_item_event(&ids["root"], PlanItemEvent::Fault, t(2))
@@ -1129,7 +1224,7 @@ mod tests {
     #[test]
     fn exit_terminates_an_active_item_directly() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         let events = case
             .dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Exit, t(2))
@@ -1191,7 +1286,7 @@ mod tests {
     #[test]
     fn history_sequences_are_strictly_monotonic() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         case.transition(CaseTransition::Suspend, t(2)).unwrap();
         case.transition(CaseTransition::Resume, t(3)).unwrap();
@@ -1217,7 +1312,7 @@ mod tests {
     #[test]
     fn case_instance_roundtrips_through_json() {
         let (mut case, ids) = started_case();
-        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::ManualStart, t(1))
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
             .unwrap();
         case.apply_case_file_transition(
             &CaseFileItemId::new("cfi_doc"),

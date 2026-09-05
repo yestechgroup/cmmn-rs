@@ -171,6 +171,19 @@ pub enum CaseEvent {
         /// The plan item definition.
         definition: PlanItemDefinitionId,
     },
+    /// A plan item instance was created in `Available` state (the `create`
+    /// standard event, Table 5.31). Emitted for repetition successors; the
+    /// initial instances created by
+    /// [`crate::runtime::CaseInstance::start`] predate the history and are
+    /// not re-announced.
+    PlanItemCreated {
+        /// The case instance.
+        case_id: CaseId,
+        /// The plan item instance.
+        item: PlanItemInstanceId,
+        /// The plan item definition.
+        definition: PlanItemDefinitionId,
+    },
     /// A sentry became TRUE (emitted by the engine's reactive loop).
     SentrySatisfied {
         /// The case instance.
@@ -207,6 +220,7 @@ impl CaseEvent {
             | CaseEvent::PlanItemFaulted { case_id, .. }
             | CaseEvent::PlanItemOccurred { case_id, .. }
             | CaseEvent::PlanItemReactivated { case_id, .. }
+            | CaseEvent::PlanItemCreated { case_id, .. }
             | CaseEvent::SentrySatisfied { case_id, .. } => case_id,
         }
     }
@@ -351,13 +365,18 @@ mod tests {
                 item: item.clone(),
                 definition: definition.clone(),
             },
+            CaseEvent::PlanItemCreated {
+                case_id: case_id.clone(),
+                item: item.clone(),
+                definition: definition.clone(),
+            },
             CaseEvent::SentrySatisfied {
                 case_id: case_id.clone(),
                 sentry: SentryId::new("sentry_1"),
                 plan_item: definition,
             },
         ];
-        assert_eq!(events.len(), 22);
+        assert_eq!(events.len(), 23);
         for event in events {
             assert_eq!(event.case_id(), &case_id);
         }
