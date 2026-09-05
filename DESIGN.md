@@ -1,4 +1,4 @@
-# cmmn-rs — Design Notes (M1: Vertical Slice)
+# cmmn-rs — Design Notes (M2)
 
 A CMMN 1.1 case engine in Rust: **domain metamodel + event-driven runtime**, with
 JSON as the canonical interchange/persistence boundary (XML import deferred).
@@ -96,12 +96,63 @@ the ENGINE evaluates them against the case-file FEEL scope.
   consumption, a successor's entry criterion could fire at most once ever,
   and global on-part accumulation would fire it on stale occurrences.
 
-## Deferred (M2+)
+## Discretionary planning (M2b, §5.4.9 / §8.7, cmmn-engine)
 
-- Discretionary plan items + planning tables
+Planning tables (`CasePlanModel.planning_tables`), discretionary items
+(`discretionary_items`), and applicability rules (`applicability_rules`) live
+flat in the plan model, mirroring the sentry flattening. A planning table's
+`context` says which stage (incl. the case plan model root) or User task it
+belongs to; its `items` are discretionary item references in presentation
+order. Validation enforces: context definitions exist and are a Stage / User
+task (one table per context), items resolve, discretionary `definition_ref`s
+resolve to **Task** definitions, and role/applicability refs resolve.
+
+Engine surface: `CaseEngine::planning_options(case) -> Vec<PlanningOption>`
+lists what may be planned right now; `CaseAction::Plan { item, context }`
+plans an item into an `Active` stage instance (or `Active` User task
+instance, whose **parent stage** receives the occurrence per §8.7). The
+planned occurrence is a plain new instance of the referenced definition
+(`PlanItemCreated` + audit `DiscretionaryItemPlanned` events) and then flows
+through the ordinary entry-criterion/activation machinery.
+
+Decisions and M2b scope cuts (documented deviations):
+
+- **Instantiation at case start follows the containment tree.** Only
+  definitions reachable from the root stage through stage children are
+  instantiated by `CaseInstance::start`; definitions referenced only by
+  discretionary items obtain instances when planned. (Before planning this
+  was moot — no definition was ever unreachable.)
+- **Planning into Active contexts only.** Table 8.13 permits planning while a
+  stage is Available/Enabled/etc. with instantiation deferred until the stage
+  becomes Active; that deferred-instantiation bookkeeping, plus
+  reactivation-driven planning into a completed case plan model, is deferred.
+  `planning_options`/`Plan` operate only on `Active` contexts and fail
+  otherwise.
+- **Discretionary stages deferred.** Table 5.37 allows a discretionary item
+  to reference a Stage; instantiating one requires materializing its whole
+  subtree at plan time. M2b restricts `definition_ref` to Tasks
+  (`DiscretionaryDefinitionNotTask`). Discretionary-item-level control
+  overrides are likewise deferred — planned occurrences follow the referenced
+  definition's own control and criteria.
+- **Roles are advisory.** `authorized_roles` are advertised on
+  `PlanningOption` but not enforced by the engine (it has no actor concept),
+  matching `TaskDefinition.required_role`.
+- **Applicability rules gate both listing and action.** All applicability
+  rules of the table and the item must evaluate TRUE for the item to be
+  listed or planned. A rule that cannot be evaluated against the current
+  case file (e.g. its case file item is not created yet) counts as *not
+  applicable* — applicability is a gate, not a query.
+- **Contexts indexed once.** `CaseEngine::new` builds a context-definition →
+  planning-table index and eagerly parses applicability rule conditions
+  (bad FEEL fails construction), like sentry if-parts.
+
+## Deferred (M3+)
+
+- Discretionary stages, planning into non-Active contexts (incl.
+  reactivation-driven planning at the case plan model), role enforcement
 - Parameter mapping / binding, process & case task implementations, decision tasks (DMN)
 - Entry-criterion-driven / milestone repetition (see above)
-- `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
+- Timers (caller-driven), `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
 - Persistence/backends (the event log is the seam)
 
 ## Conventions

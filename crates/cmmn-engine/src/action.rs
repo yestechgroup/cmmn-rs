@@ -1,6 +1,6 @@
 //! Case-worker and system actions driving a running case.
 
-use cmmn_core::ids::{CaseFileItemId, PlanItemInstanceId};
+use cmmn_core::ids::{CaseFileItemId, DiscretionaryItemId, PlanItemInstanceId};
 
 /// An externally requested action on a case; the engine translates it into
 /// guarded core transitions and then runs the sentry quiescence loop.
@@ -25,6 +25,18 @@ pub enum CaseAction {
     ReEnable(PlanItemInstanceId),
     /// `fault` an active plan item instance (`Active` → `Failed`).
     Fault(PlanItemInstanceId),
+    /// Plans a discretionary item into the context plan item instance
+    /// (CMMN 1.1 §8.7). The context must be a `Stage` instance in `Active`
+    /// state, or a `User` task instance in `Active` state (whose parent stage
+    /// receives the planned instance). The planned occurrence is instantiated
+    /// immediately (Table 8.13 active-context path) and follows the
+    /// referenced definition's entry criteria and behavior rules.
+    Plan {
+        /// The discretionary item to plan.
+        item: DiscretionaryItemId,
+        /// The plan item instance (stage or user task) to plan into.
+        context: PlanItemInstanceId,
+    },
     /// `create` a case file item instance with content.
     CaseFileCreate(CaseFileItemId, Option<serde_json::Value>),
     /// `update` a case file item instance with content.

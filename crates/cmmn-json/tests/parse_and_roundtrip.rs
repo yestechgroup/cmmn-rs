@@ -70,6 +70,7 @@ fn fixture_structure_is_complete() {
             "kyc_complete",
             "risk_assessment",
             "enhanced_due_diligence",
+            "legal_review",
         ]
     );
 

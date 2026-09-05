@@ -431,6 +431,20 @@
         ],
         "exit_criteria": [],
         "control": null
+      },
+      "legal_review": {
+        "id": "legal_review",
+        "name": "Legal Counsel Review",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "compliance_officer",
+            "planning_mode": "Manual"
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": [],
+        "control": null
       }
     },
     "sentries": {
@@ -519,6 +533,30 @@
         "if_part": null
       }
     },
+    "planning_tables": {
+      "planning_table_risk_assessment": {
+        "id": "planning_table_risk_assessment",
+        "name": "Risk Assessment Planning",
+        "context": {
+          "Stage": "risk_assessment"
+        },
+        "items": [
+          "discretionary_legal_review"
+        ],
+        "applicability_rules": [],
+        "authorized_roles": []
+      }
+    },
+    "discretionary_items": {
+      "discretionary_legal_review": {
+        "id": "discretionary_legal_review",
+        "name": "Legal Counsel Review",
+        "definition_ref": "legal_review",
+        "authorized_roles": [],
+        "applicability_rules": []
+      }
+    },
+    "applicability_rules": {},
     "auto_complete": true
   },
   "roles": {

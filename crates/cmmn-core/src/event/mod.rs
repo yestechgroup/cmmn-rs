@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 
 use crate::definition::CaseFileItemTransition;
 use crate::ids::{
-    CaseFileItemId, CaseFileItemInstanceId, CaseId, PlanItemDefinitionId, PlanItemInstanceId,
-    SentryId,
+    CaseFileItemId, CaseFileItemInstanceId, CaseId, DiscretionaryItemId, PlanItemDefinitionId,
+    PlanItemInstanceId, SentryId,
 };
 
 /// A domain event of a running case.
@@ -193,6 +193,22 @@ pub enum CaseEvent {
         /// The plan item definition owning the criterion that armed the sentry.
         plan_item: PlanItemDefinitionId,
     },
+    /// A discretionary item was planned into a stage instance and its
+    /// definition was instantiated (emitted by the engine; §8.7). The
+    /// instance creation itself is recorded as
+    /// [`CaseEvent::PlanItemCreated`].
+    DiscretionaryItemPlanned {
+        /// The case instance.
+        case_id: CaseId,
+        /// The planned discretionary item.
+        item: DiscretionaryItemId,
+        /// The plan item definition that was instantiated.
+        definition: PlanItemDefinitionId,
+        /// The newly created plan item instance.
+        instance: PlanItemInstanceId,
+        /// The stage instance the item was planned into.
+        parent: PlanItemInstanceId,
+    },
 }
 
 impl CaseEvent {
@@ -221,7 +237,8 @@ impl CaseEvent {
             | CaseEvent::PlanItemOccurred { case_id, .. }
             | CaseEvent::PlanItemReactivated { case_id, .. }
             | CaseEvent::PlanItemCreated { case_id, .. }
-            | CaseEvent::SentrySatisfied { case_id, .. } => case_id,
+            | CaseEvent::SentrySatisfied { case_id, .. }
+            | CaseEvent::DiscretionaryItemPlanned { case_id, .. } => case_id,
         }
     }
 }
@@ -373,10 +390,17 @@ mod tests {
             CaseEvent::SentrySatisfied {
                 case_id: case_id.clone(),
                 sentry: SentryId::new("sentry_1"),
-                plan_item: definition,
+                plan_item: definition.clone(),
+            },
+            CaseEvent::DiscretionaryItemPlanned {
+                case_id: case_id.clone(),
+                item: crate::ids::DiscretionaryItemId::new("discretionary_1"),
+                definition: definition.clone(),
+                instance: item.clone(),
+                parent: item,
             },
         ];
-        assert_eq!(events.len(), 23);
+        assert_eq!(events.len(), 24);
         for event in events {
             assert_eq!(event.case_id(), &case_id);
         }

@@ -85,6 +85,18 @@ define_id!(
     /// Uniquely identifies a case file item instance within a case instance.
     CaseFileItemInstanceId
 );
+define_id!(
+    /// Uniquely identifies a planning table within a case definition.
+    PlanningTableId
+);
+define_id!(
+    /// Uniquely identifies a discretionary item within a case definition.
+    DiscretionaryItemId
+);
+define_id!(
+    /// Uniquely identifies an applicability rule within a case definition.
+    ApplicabilityRuleId
+);
 
 /// Generate a fresh UUIDv4 string, used for runtime instance identifiers.
 pub fn new_uuid() -> String {

@@ -43,6 +43,12 @@ State changes must go through guarded `transition()` methods (state fields are p
 
 `CaseEngine` is stateless w.r.t. instances: sentry on-part accumulation and one-shot consumption are derived by replaying `case.history()`. Consequence: `SentrySatisfied` events MUST be recorded in history or replay breaks. Don't add engine-side mutable state without a persistence story.
 
-## Scope discipline (M1)
+## Scope discipline (M2)
 
-Deferred features are listed at the bottom of DESIGN.md (discretionary planning, repetition/required/manual-activation rules, timers, parameter mapping, DMN tasks, XML import, CLI, persistence). Check there before inventing fields — some struct fields are deliberately reserved-but-unimplemented.
+Deferred features are listed at the bottom of DESIGN.md (discretionary stages, planning into non-Active contexts, timers, parameter mapping, DMN tasks, XML import, CLI, persistence). Check there before inventing fields.
+
+Planning-specific traps:
+
+- `CaseInstance::start` instantiates only the **containment tree** (root + recursive stage children). Definitions referenced only by discretionary items get instances only when planned — don't reintroduce all-definitions instantiation.
+- Planning contexts must be `Active`; `CaseAction::Plan` targets the context stage instance (or, for User-task contexts, that task's parent stage). Roles on planning options are advisory (engine has no actor).
+- Applicability rule evaluation errors count as "not applicable" (a gate), not as engine errors.

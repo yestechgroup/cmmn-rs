@@ -15,5 +15,5 @@ mod run_state;
 mod scope;
 
 pub use crate::action::CaseAction;
-pub use crate::engine::CaseEngine;
+pub use crate::engine::{CaseEngine, PlanningOption};
 pub use crate::error::EngineError;

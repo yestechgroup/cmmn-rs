@@ -13,10 +13,15 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use cmmn_core::definition::{CaseDefinition, CaseFileItemTransition, OnPart, PlanItemKind, Rule};
+use cmmn_core::definition::{
+    CaseDefinition, CaseFileItemTransition, OnPart, PlanItemKind, PlanningTableContext, Rule,
+};
 use cmmn_core::event::CaseEvent;
 use cmmn_core::expression::Expression;
-use cmmn_core::ids::{CaseId, PlanItemDefinitionId, PlanItemInstanceId, SentryId};
+use cmmn_core::ids::{
+    ApplicabilityRuleId, CaseId, DiscretionaryItemId, PlanItemDefinitionId, PlanItemInstanceId,
+    PlanningTableId, RoleId, SentryId,
+};
 use cmmn_core::runtime::{
     CaseInstance, CaseState, CaseTransition, PlanItemEvent, PlanItemKindClass, PlanItemState,
     TransitionError,
@@ -24,7 +29,7 @@ use cmmn_core::runtime::{
 use indexmap::IndexMap;
 
 use crate::action::CaseAction;
-use crate::error::EngineError;
+use crate::error::{EngineError, PlanningError};
 use crate::run_state::{OnPartIndex, OnPartKey, RunState};
 use crate::scope::evaluate_expression;
 
@@ -54,6 +59,28 @@ pub struct CaseEngine {
     criteria_index: IndexMap<SentryId, Vec<SentryCriterion>>,
     stages: IndexMap<PlanItemDefinitionId, StageInfo>,
     kind_classes: HashMap<PlanItemDefinitionId, PlanItemKindClass>,
+    /// Applicability rule conditions, eagerly parsed (Table 5.38).
+    applicability: IndexMap<ApplicabilityRuleId, Expression>,
+    /// Planning table per context plan item definition (Stage or User task).
+    table_by_context: HashMap<PlanItemDefinitionId, PlanningTableId>,
+}
+
+/// One discretionary item offered for planning right now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanningOption {
+    /// The discretionary item offered.
+    pub item: DiscretionaryItemId,
+    /// Its human-readable name.
+    pub name: String,
+    /// The task definition that would be instantiated.
+    pub definition: PlanItemDefinitionId,
+    /// The planning table offering it.
+    pub table: PlanningTableId,
+    /// The context instance to plan into (a `Stage` instance, or a `User`
+    /// task instance whose parent stage receives the planned instance).
+    pub context: PlanItemInstanceId,
+    /// Roles authorized to plan this item (empty = any role).
+    pub authorized_roles: Vec<RoleId>,
 }
 
 impl CaseEngine {
@@ -84,6 +111,22 @@ impl CaseEngine {
                     Expression::parse(condition.language, condition.source.clone())?;
                 }
             }
+        }
+        let mut applicability = IndexMap::new();
+        for rule in model.plan_model.applicability_rules.values() {
+            if let Some(condition) = &rule.condition {
+                let parsed = Expression::parse(condition.language, condition.source.clone())?;
+                applicability.insert(rule.id.clone(), parsed);
+            }
+        }
+        let mut table_by_context: HashMap<PlanItemDefinitionId, PlanningTableId> = HashMap::new();
+        for table in model.plan_model.planning_tables.values() {
+            let context_id = match &table.context {
+                PlanningTableContext::Stage(id) | PlanningTableContext::HumanTask(id) => id,
+            };
+            table_by_context
+                .entry(context_id.clone())
+                .or_insert_with(|| table.id.clone());
         }
         let mut on_part_index: OnPartIndex = HashMap::new();
         for sentry in model.plan_model.sentries.values() {
@@ -142,6 +185,8 @@ impl CaseEngine {
             criteria_index,
             stages,
             kind_classes,
+            applicability,
+            table_by_context,
         })
     }
 
@@ -308,6 +353,9 @@ impl CaseEngine {
                 &mut events,
                 &mut terminal,
             )?,
+            CaseAction::Plan { item, context } => {
+                self.plan(case, item, context, at, &mut events)?
+            }
             CaseAction::CaseFileCreate(item, value) => {
                 let emitted = case.apply_case_file_transition(
                     &item,
@@ -847,6 +895,222 @@ impl CaseEngine {
             Err(EngineError::CaseNotActive(case.state()))
         }
     }
+
+    // ------------------------------------------------------------------
+    // Discretionary planning (§8.7, Table 8.13)
+    // ------------------------------------------------------------------
+
+    /// Lists the discretionary items that may currently be planned into an
+    /// `Active` stage instance (or `Active` user task instance, whose parent
+    /// stage receives the planned occurrence).
+    ///
+    /// An item is offered only when every applicability rule of its planning
+    /// table and of the item itself evaluates to TRUE against the current
+    /// case file (Table 5.36). Authorized roles are advertised on the option
+    /// but not enforced by the engine — role checking is the caller's (the
+    /// engine has no actor concept). M2b scope: planning contexts other than
+    /// `Active` instances (whose occurrences would only be instantiated when
+    /// the context becomes `Active`) are deferred — see DESIGN.md.
+    pub fn planning_options(
+        &self,
+        case: &CaseInstance,
+    ) -> Result<Vec<PlanningOption>, EngineError> {
+        let mut options = Vec::new();
+        for instance in case.plan_items.values() {
+            if instance.state() != PlanItemState::Active {
+                continue;
+            }
+            let definition_id = &instance.definition_id;
+            let Some(table_id) = self.table_by_context.get(definition_id) else {
+                continue;
+            };
+            let Some(table) = self.model.plan_model.planning_tables.get(table_id) else {
+                continue;
+            };
+            let table_holds = self.table_applies(case, table)?;
+            if !table_holds {
+                continue;
+            }
+            for item_id in &table.items {
+                let Some(item) = self.model.plan_model.discretionary_items.get(item_id) else {
+                    continue;
+                };
+                if !self.item_applies(case, item)? {
+                    continue;
+                }
+                options.push(PlanningOption {
+                    item: item.id.clone(),
+                    name: item.name.clone(),
+                    definition: item.definition_ref.clone(),
+                    table: table.id.clone(),
+                    context: instance.id.clone(),
+                    authorized_roles: item.authorized_roles.clone(),
+                });
+            }
+        }
+        Ok(options)
+    }
+
+    /// Applies the discretionary `Plan` action: validates the context
+    /// instance and item, evaluates applicability rules, and instantiates
+    /// the referenced definition under the target stage instance (§8.7).
+    fn plan(
+        &self,
+        case: &mut CaseInstance,
+        item: DiscretionaryItemId,
+        context: PlanItemInstanceId,
+        at: DateTime<Utc>,
+        events: &mut Vec<CaseEvent>,
+    ) -> Result<(), EngineError> {
+        self.require_active(case)?;
+        let Some(context_instance) = case.plan_item(&context) else {
+            return Err(EngineError::Planning(PlanningError::UnknownContext {
+                context_id: context.to_string(),
+            }));
+        };
+        let context_definition = &context_instance.definition_id;
+        if context_instance.state() != PlanItemState::Active {
+            return Err(EngineError::Planning(PlanningError::ContextNotActive {
+                context_id: context_definition.to_string(),
+            }));
+        }
+        let Some(table_id) = self.table_by_context.get(context_definition).cloned() else {
+            return Err(EngineError::Planning(PlanningError::ContextWithoutTable {
+                context_id: context_definition.to_string(),
+            }));
+        };
+        let table = self
+            .model
+            .plan_model
+            .planning_tables
+            .get(&table_id)
+            .expect("index and model agree");
+        if !self.table_applies(case, table)? {
+            return Err(EngineError::Planning(PlanningError::ItemNotApplicable {
+                item_id: item.to_string(),
+            }));
+        }
+        let Some(discretionary) = self.model.plan_model.discretionary_items.get(&item) else {
+            return Err(EngineError::Planning(
+                PlanningError::UnknownDiscretionaryItem {
+                    item_id: item.to_string(),
+                },
+            ));
+        };
+        if !table.items.contains(&item) {
+            return Err(EngineError::Planning(PlanningError::ItemNotOffered {
+                item_id: item.to_string(),
+                table_id: table.id.to_string(),
+            }));
+        }
+        if !self.item_applies(case, discretionary)? {
+            return Err(EngineError::Planning(PlanningError::ItemNotApplicable {
+                item_id: item.to_string(),
+            }));
+        }
+        let definition_id = &discretionary.definition_ref;
+        let Some(definition) = self.model.plan_model.plan_items.get(definition_id) else {
+            return Err(EngineError::Planning(PlanningError::UnknownDefinition {
+                item_id: item.to_string(),
+                definition_id: definition_id.to_string(),
+            }));
+        };
+        if !matches!(definition.kind, PlanItemKind::Task(_)) {
+            return Err(EngineError::Planning(
+                PlanningError::DefinitionNotPlanAble {
+                    item_id: item.to_string(),
+                    definition_id: definition_id.to_string(),
+                },
+            ));
+        }
+        // The target parent stage: for a Stage context it is the context
+        // instance itself; for a User task context it is the task's parent
+        // stage instance (§8.7: planned items are added to the parent stage).
+        let parent = match table.context {
+            PlanningTableContext::Stage(_) => Some(context.clone()),
+            PlanningTableContext::HumanTask(_) => context_instance.parent.clone(),
+        };
+        let Some(parent) = parent else {
+            return Err(EngineError::Planning(PlanningError::ContextWithoutParent {
+                context_id: context_definition.to_string(),
+            }));
+        };
+        let (instance, mut created) =
+            case.create_plan_item_instance(&self.model, definition_id, &parent, at)?;
+        events.append(&mut created);
+        let planned = CaseEvent::DiscretionaryItemPlanned {
+            case_id: case.id.clone(),
+            item: item.clone(),
+            definition: definition_id.clone(),
+            instance: instance.clone(),
+            parent: parent.clone(),
+        };
+        events.push(planned.clone());
+        case.history.push(cmmn_core::event::CaseEventRecord {
+            sequence: case.history.len() as u64,
+            timestamp: at,
+            event: planned,
+        });
+        // The planned occurrence follows the ordinary lifecycle: apply the
+        // entry decision now (an occurrence with entry criteria waits armed).
+        if definition.entry_criteria.is_empty() {
+            let event = self.entry_decision(case, definition_id)?;
+            let emitted = case.dispatch_plan_item_event(&instance, event, at)?;
+            events.extend(emitted);
+        }
+        Ok(())
+    }
+
+    /// Whether the applicability rules of `table` all evaluate TRUE on the
+    /// current case file (an empty rule set is always applicable).
+    fn table_applies(
+        &self,
+        case: &CaseInstance,
+        table: &cmmn_core::definition::PlanningTable,
+    ) -> Result<bool, EngineError> {
+        for rule_id in &table.applicability_rules {
+            if !self.rule_holds(case, rule_id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the applicability rules of `item` all evaluate TRUE on the
+    /// current case file.
+    fn item_applies(
+        &self,
+        case: &CaseInstance,
+        item: &cmmn_core::definition::DiscretionaryItem,
+    ) -> Result<bool, EngineError> {
+        for rule_id in &item.applicability_rules {
+            if !self.rule_holds(case, rule_id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Evaluates one applicability rule (a condition-less rule is TRUE).
+    ///
+    /// A rule whose expression cannot be evaluated against the current case
+    /// file — typically because the case file item it reads has not been
+    /// created yet — does not hold: applicability is a *gate*, and an
+    /// unreadable condition must not make planning available (Table 5.38).
+    fn rule_holds(
+        &self,
+        case: &CaseInstance,
+        rule_id: &ApplicabilityRuleId,
+    ) -> Result<bool, EngineError> {
+        let Some(expression) = self.applicability.get(rule_id) else {
+            return Ok(true);
+        };
+        match evaluate_expression(&self.model, case, expression) {
+            Ok(holds) => Ok(holds),
+            Err(EngineError::Expression(_)) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
 }
 
 /// The lifecycle class of a plan item definition.
@@ -1044,6 +1308,9 @@ mod tests {
                 name: "Root".to_owned(),
                 plan_items: items,
                 sentries: sentry_map,
+                planning_tables: IndexMap::new(),
+                discretionary_items: IndexMap::new(),
+                applicability_rules: IndexMap::new(),
                 auto_complete: root_auto_complete,
             },
             roles: IndexMap::new(),
@@ -1061,6 +1328,20 @@ mod tests {
         at: DateTime<Utc>,
     ) -> Result<Vec<CaseEvent>, EngineError> {
         let action = action(case);
+        engine.apply(case, action, at)
+    }
+
+    fn plan_into(
+        engine: &CaseEngine,
+        case: &mut CaseInstance,
+        item: &str,
+        context: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<CaseEvent>, EngineError> {
+        let action = CaseAction::Plan {
+            item: cmmn_core::ids::DiscretionaryItemId::new(item),
+            context: CaseEngine::find_instance(case, &pid(context)).unwrap(),
+        };
         engine.apply(case, action, at)
     }
 
@@ -2356,5 +2637,448 @@ mod tests {
             error,
             EngineError::Expression(ExpressionError::Parse { .. })
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // Discretionary planning (§8.7)
+    // ------------------------------------------------------------------
+
+    fn discretionary_item(id: &str, definition: &str) -> cmmn_core::definition::DiscretionaryItem {
+        cmmn_core::definition::DiscretionaryItem {
+            id: cmmn_core::ids::DiscretionaryItemId::new(id),
+            name: id.to_owned(),
+            definition_ref: pid(definition),
+            authorized_roles: Vec::new(),
+            applicability_rules: Vec::new(),
+        }
+    }
+
+    fn planning_table(
+        id: &str,
+        context: PlanItemDefinitionId,
+        items: &[&str],
+    ) -> cmmn_core::definition::PlanningTable {
+        cmmn_core::definition::PlanningTable {
+            id: cmmn_core::ids::PlanningTableId::new(id),
+            name: id.to_owned(),
+            context: cmmn_core::definition::PlanningTableContext::Stage(context),
+            items: items
+                .iter()
+                .map(|item| cmmn_core::ids::DiscretionaryItemId::new(*item))
+                .collect(),
+            applicability_rules: Vec::new(),
+            authorized_roles: Vec::new(),
+        }
+    }
+
+    fn applicability_rule(
+        id: &str,
+        condition: Option<&str>,
+    ) -> cmmn_core::definition::ApplicabilityRule {
+        cmmn_core::definition::ApplicabilityRule {
+            id: cmmn_core::ids::ApplicabilityRuleId::new(id),
+            name: id.to_owned(),
+            condition: condition
+                .map(|source| Expression::parse(ExpressionLanguage::Feel, source).unwrap()),
+        }
+    }
+
+    /// A definition whose root stage owns a planning table offering the
+    /// discretionary `plan_me` task (a definition NOT in any stage's
+    /// children, so it starts uninstantiated).
+    fn planning_definition(case_file: Vec<CaseFileItemDefinition>) -> CaseDefinition {
+        let mut def = definition(
+            false,
+            vec![
+                root(&["task_gate"], false),
+                task("task_gate", &[]),
+                task("plan_me", &[]),
+            ],
+            vec![],
+            case_file,
+        );
+        def.plan_model.discretionary_items.insert(
+            cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me"),
+            discretionary_item("disc_plan_me", "plan_me"),
+        );
+        def.plan_model.planning_tables.insert(
+            cmmn_core::ids::PlanningTableId::new("pt_root"),
+            planning_table("pt_root", pid("root"), &["disc_plan_me"]),
+        );
+        def
+    }
+
+    #[test]
+    fn planning_options_offer_items_of_active_stage_tables() {
+        let engine = CaseEngine::new(planning_definition(vec![])).unwrap();
+        let (case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        let options = engine.planning_options(&case).unwrap();
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            options[0].item.to_string(),
+            "disc_plan_me",
+            "the root stage instance is Active and owns the table"
+        );
+        assert_eq!(options[0].definition.to_string(), "plan_me");
+        assert_eq!(options[0].table.to_string(), "pt_root");
+        // The discretionary definition is not instantiated at case start.
+        assert!(CaseEngine::find_instance(&case, &pid("plan_me")).is_none());
+    }
+
+    #[test]
+    fn plan_instantiates_the_definition_under_the_active_stage() {
+        let engine = CaseEngine::new(planning_definition(vec![])).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        let events = plan_into(&engine, &mut case, "disc_plan_me", "root", t(1)).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CaseEvent::DiscretionaryItemPlanned { item, definition, .. }
+                if *item == cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me")
+                    && *definition == pid("plan_me")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CaseEvent::PlanItemCreated { definition, .. } if *definition == pid("plan_me")
+        )));
+        // The planned occurrence follows the entry decision: no entry
+        // criteria, MAR default TRUE → `enable`.
+        assert_eq!(state_of(&case, "plan_me"), PlanItemState::Enabled);
+        // It is a normal child of the root stage now.
+        assert_eq!(
+            case.plan_item(&id_of(&case, "plan_me")).unwrap().parent,
+            Some(id_of(&case, "root"))
+        );
+    }
+
+    #[test]
+    fn plan_is_rejected_without_an_active_case() {
+        let engine = CaseEngine::new(planning_definition(vec![])).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        engine
+            .apply(&mut case, CaseAction::SuspendCase, t(1))
+            .unwrap();
+        let error = plan_into(&engine, &mut case, "disc_plan_me", "root", t(2)).unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::CaseNotActive(CaseState::Suspended)
+        ));
+    }
+
+    #[test]
+    fn plan_is_rejected_for_unknown_item_and_unknown_context() {
+        let engine = CaseEngine::new(planning_definition(vec![])).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        let unknown_item = plan_into(&engine, &mut case, "ghost", "root", t(1)).unwrap_err();
+        assert!(matches!(
+            unknown_item,
+            EngineError::Planning(PlanningError::UnknownDiscretionaryItem { ref item_id })
+                if item_id == "ghost"
+        ));
+        let unknown_context = engine
+            .apply(
+                &mut case,
+                CaseAction::Plan {
+                    item: cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me"),
+                    context: PlanItemInstanceId::new("ghost"),
+                },
+                t(2),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            unknown_context,
+            EngineError::Planning(PlanningError::UnknownContext { ref context_id })
+                if context_id == "ghost"
+        ));
+    }
+
+    #[test]
+    fn applicability_rule_gates_planning_options_and_the_plan_action() {
+        let case_file = vec![cfi_item("flag")];
+        let mut def = planning_definition(case_file);
+        def.plan_model.applicability_rules.insert(
+            cmmn_core::ids::ApplicabilityRuleId::new("rule_flag"),
+            applicability_rule("rule_flag", Some("flag.allow = true")),
+        );
+        // Apply the rule at the item level.
+        def.plan_model
+            .discretionary_items
+            .get_mut(&cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me"))
+            .unwrap()
+            .applicability_rules
+            .push(cmmn_core::ids::ApplicabilityRuleId::new("rule_flag"));
+        let engine = CaseEngine::new(def).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        // The rule does not hold yet → nothing is offered.
+        assert!(engine.planning_options(&case).unwrap().is_empty());
+        let error = plan_into(&engine, &mut case, "disc_plan_me", "root", t(1)).unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Planning(PlanningError::ItemNotApplicable { ref item_id })
+                if item_id == "disc_plan_me"
+        ));
+        // Rule satisfied → the item is offered and can be planned.
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(
+                    CaseFileItemId::new("flag"),
+                    Some(json!({ "allow": true })),
+                ),
+                t(2),
+            )
+            .unwrap();
+        assert_eq!(engine.planning_options(&case).unwrap().len(), 1);
+        plan_into(&engine, &mut case, "disc_plan_me", "root", t(3)).unwrap();
+        assert_eq!(state_of(&case, "plan_me"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn planning_into_a_user_task_context_lands_in_the_parent_stage() {
+        let mut def = definition(
+            false,
+            vec![
+                root(&["task_host"], false),
+                task("task_host", &[]),
+                task("plan_me", &[]),
+            ],
+            vec![],
+            vec![],
+        );
+        def.plan_model.discretionary_items.insert(
+            cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me"),
+            discretionary_item("disc_plan_me", "plan_me"),
+        );
+        def.plan_model.planning_tables.insert(
+            cmmn_core::ids::PlanningTableId::new("pt_host"),
+            cmmn_core::definition::PlanningTable {
+                id: cmmn_core::ids::PlanningTableId::new("pt_host"),
+                name: "pt_host".to_owned(),
+                context: cmmn_core::definition::PlanningTableContext::HumanTask(pid("task_host")),
+                items: vec![cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me")],
+                applicability_rules: Vec::new(),
+                authorized_roles: Vec::new(),
+            },
+        );
+        let engine = CaseEngine::new(def).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        // The host task must be Active before its table is usable.
+        assert!(engine.planning_options(&case).unwrap().is_empty());
+        let host = id_of(&case, "task_host");
+        engine
+            .apply(&mut case, CaseAction::Start(host), t(1))
+            .unwrap();
+        let options = engine.planning_options(&case).unwrap();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].context, id_of(&case, "task_host"));
+        plan_into(&engine, &mut case, "disc_plan_me", "task_host", t(2)).unwrap();
+        // The planned occurrence lands in the ROOT stage, not under the task.
+        assert_eq!(
+            case.plan_item(&id_of(&case, "plan_me")).unwrap().parent,
+            Some(id_of(&case, "root"))
+        );
+    }
+
+    #[test]
+    fn planned_item_blocks_case_completion_until_settled() {
+        let mut def = definition(
+            false,
+            vec![
+                root(&["task_gate"], false),
+                task("task_gate", &[]),
+                task("plan_me", &[]),
+            ],
+            vec![],
+            vec![],
+        );
+        def.plan_model.discretionary_items.insert(
+            cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me"),
+            discretionary_item("disc_plan_me", "plan_me"),
+        );
+        def.plan_model.planning_tables.insert(
+            cmmn_core::ids::PlanningTableId::new("pt_root"),
+            planning_table("pt_root", pid("root"), &["disc_plan_me"]),
+        );
+        let engine = CaseEngine::new(def).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_gate")),
+            t(1),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_gate")),
+            t(2),
+        )
+        .unwrap();
+        assert_eq!(case.state(), CaseState::Active);
+        // Plan an additional discretionary task into the Active root: the
+        // planned Enabled occurrence now blocks manual case completion.
+        plan_into(&engine, &mut case, "disc_plan_me", "root", t(3)).unwrap();
+        assert_eq!(case.state(), CaseState::Active);
+        let error = engine
+            .apply(&mut case, CaseAction::CompleteCase, t(4))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Transition(TransitionError::CaseNotCompletable { blocking })
+                if blocking.contains(&id_of(&case, "plan_me").to_string())
+        ));
+        // Settle the planned task → the case can complete now.
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "plan_me")),
+            t(5),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "plan_me")),
+            t(6),
+        )
+        .unwrap();
+        let events = engine
+            .apply(&mut case, CaseAction::CompleteCase, t(7))
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, CaseEvent::CaseCompleted { .. }))
+        );
+        assert_eq!(case.state(), CaseState::Completed);
+    }
+
+    #[test]
+    fn planned_item_with_entry_criteria_waits_for_its_criterion() {
+        let mut def = definition(
+            false,
+            vec![
+                root(&["trigger_task"], false),
+                task("trigger_task", &[]),
+                task("plan_me", &[criterion("crit_plan", "sentry_data")]),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                None,
+            )],
+            vec![cfi_item("data")],
+        );
+        def.plan_model.discretionary_items.insert(
+            cmmn_core::ids::DiscretionaryItemId::new("disc_plan_me"),
+            discretionary_item("disc_plan_me", "plan_me"),
+        );
+        def.plan_model.planning_tables.insert(
+            cmmn_core::ids::PlanningTableId::new("pt_root"),
+            planning_table("pt_root", pid("root"), &["disc_plan_me"]),
+        );
+        let engine = CaseEngine::new(def).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        // Plan before the criterion can ever fire: the instance stays
+        // Available, armed for its entry sentry.
+        plan_into(&engine, &mut case, "disc_plan_me", "root", t(1)).unwrap();
+        assert_eq!(state_of(&case, "plan_me"), PlanItemState::Available);
+        // Fire the case-file criterion → the planned item is enabled.
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("data"), Some(json!("v1"))),
+                t(2),
+            )
+            .unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(CaseFileItemId::new("data"), Some(json!("v2"))),
+                t(3),
+            )
+            .unwrap();
+        assert_eq!(state_of(&case, "plan_me"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn fixture_discretionary_item_is_planable_once_risk_assessment_is_active() {
+        let model = cmmn_json::deserialize_case_definition(FIXTURE).unwrap();
+        let engine = CaseEngine::new(model).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        // risk_assessment is not active yet → no planning options at all
+        // (its stage instance is dormant).
+        assert!(engine.planning_options(&case).unwrap().is_empty());
+        // The discretionary definition was not instantiated at case start.
+        assert!(CaseEngine::find_instance(&case, &pid("legal_review")).is_none());
+        // Drive risk_assessment to Active: start the verify stage and
+        // complete both verify tasks → kyc_complete occurs → the stage is
+        // enabled; then start it.
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "verify")),
+            t(1),
+        )
+        .unwrap();
+        for name in ["verify_identity", "check_documents"] {
+            act(
+                &engine,
+                &mut case,
+                |c| CaseAction::Start(id_of(c, name)),
+                t(2),
+            )
+            .unwrap();
+            act(
+                &engine,
+                &mut case,
+                |c| CaseAction::Complete(id_of(c, name)),
+                t(3),
+            )
+            .unwrap();
+        }
+        assert_eq!(state_of(&case, "risk_assessment"), PlanItemState::Enabled);
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "risk_assessment")),
+            t(4),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "risk_assessment"), PlanItemState::Active);
+        let options = engine.planning_options(&case).unwrap();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].item.to_string(), "discretionary_legal_review");
+        assert_eq!(options[0].definition.to_string(), "legal_review");
+        // Plan it: the legal_review task becomes Enabled under risk_assessment.
+        let risk_assessment = id_of(&case, "risk_assessment");
+        engine
+            .apply(
+                &mut case,
+                CaseAction::Plan {
+                    item: cmmn_core::ids::DiscretionaryItemId::new("discretionary_legal_review"),
+                    context: risk_assessment,
+                },
+                t(5),
+            )
+            .unwrap();
+        let legal = id_of(&case, "legal_review");
+        assert_eq!(
+            case.plan_item(&legal).unwrap().state(),
+            PlanItemState::Enabled
+        );
+        // Settle it so the scenario stays completable.
+        engine
+            .apply(&mut case, CaseAction::Start(legal.clone()), t(6))
+            .unwrap();
+        engine
+            .apply(&mut case, CaseAction::Complete(legal), t(7))
+            .unwrap();
+        assert_eq!(
+            case.plan_item(&id_of(&case, "legal_review"))
+                .unwrap()
+                .state(),
+            PlanItemState::Completed
+        );
     }
 }

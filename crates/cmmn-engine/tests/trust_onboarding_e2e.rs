@@ -321,6 +321,35 @@ fn trust_onboarding_full_adaptive_scenario() {
     .unwrap();
     assert_eq!(state_of(&case, "risk_assessment"), PlanItemState::Active);
 
+    // The compliance officer plans an ad-hoc legal counsel review into the
+    // now-active risk assessment stage (discretionary item from its planning
+    // table, §8.7). The definition was not instantiated at case start.
+    assert!(matches!(
+        CaseEngine::find_instance(&case, &def("legal_review")),
+        None
+    ));
+    let options = engine.planning_options(&case).unwrap();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].item.to_string(), "discretionary_legal_review");
+    assert_eq!(options[0].definition.to_string(), "legal_review");
+    let risk = id_of(&case, "risk_assessment");
+    let events = engine
+        .apply(
+            &mut case,
+            CaseAction::Plan {
+                item: cmmn_core::ids::DiscretionaryItemId::new("discretionary_legal_review"),
+                context: risk,
+            },
+            stamp(&mut tick),
+        )
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(event,
+        CaseEvent::DiscretionaryItemPlanned { definition, .. }
+            if *definition == def("legal_review"))));
+    assert_eq!(state_of(&case, "legal_review"), PlanItemState::Enabled);
+    start_and_complete(&engine, &mut case, "legal_review", &mut tick);
+    assert_eq!(state_of(&case, "legal_review"), PlanItemState::Completed);
+
     let events = start_and_complete(&engine, &mut case, "screen_sanctions", &mut tick);
     assert!(events.iter().any(|event| matches!(event,
         CaseEvent::PlanItemCompleted { definition, .. } if *definition == def("verify"))));

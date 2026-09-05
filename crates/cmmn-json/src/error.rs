@@ -37,4 +37,13 @@ pub enum JsonError {
         #[source]
         source: ExpressionError,
     },
+    /// An applicability rule condition could not be rehydrated into a FEEL AST.
+    #[error("cannot rehydrate condition of applicability rule `{rule_id}`: {source}")]
+    ApplicabilityExpression {
+        /// The applicability rule whose condition failed to parse.
+        rule_id: String,
+        /// The underlying expression error.
+        #[source]
+        source: ExpressionError,
+    },
 }

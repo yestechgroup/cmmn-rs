@@ -32,4 +32,75 @@ pub enum EngineError {
         /// The definition the engine was built with.
         engine: String,
     },
+    /// Discretionary planning failed.
+    #[error(transparent)]
+    Planning(#[from] PlanningError),
+}
+
+/// A failure raised while planning a discretionary item (CMMN 1.1 §8.7).
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum PlanningError {
+    /// The discretionary item does not exist in the case definition.
+    #[error("unknown discretionary item `{item_id}`")]
+    UnknownDiscretionaryItem {
+        /// The missing discretionary item.
+        item_id: String,
+    },
+    /// The context instance does not exist in the running case.
+    #[error("planning context instance `{context_id}` does not exist")]
+    UnknownContext {
+        /// The missing context instance.
+        context_id: String,
+    },
+    /// The context instance has no planning table for its definition.
+    #[error("planning context `{context_id}` has no planning table")]
+    ContextWithoutTable {
+        /// The plan item definition of the context instance.
+        context_id: String,
+    },
+    /// The discretionary item is not offered by the context's planning table.
+    #[error("discretionary item `{item_id}` is not offered by planning table `{table_id}`")]
+    ItemNotOffered {
+        /// The discretionary item.
+        item_id: String,
+        /// The planning table the item was expected in.
+        table_id: String,
+    },
+    /// The item's applicability rules evaluate to FALSE on the current case
+    /// file (Table 5.38), so planning is not allowed right now.
+    #[error("discretionary item `{item_id}` is not applicable for planning right now")]
+    ItemNotApplicable {
+        /// The discretionary item.
+        item_id: String,
+    },
+    /// The referenced Task definition does not exist.
+    #[error("discretionary item `{item_id}` references unknown definition `{definition_id}`")]
+    UnknownDefinition {
+        /// The discretionary item.
+        item_id: String,
+        /// The missing definition.
+        definition_id: String,
+    },
+    /// The referenced definition is not a plan-able Task.
+    #[error("discretionary item `{item_id}` references non-plan-able definition `{definition_id}`")]
+    DefinitionNotPlanAble {
+        /// The discretionary item.
+        item_id: String,
+        /// The referenced definition.
+        definition_id: String,
+    },
+    /// The context instance must be `Active` for planning (Table 8.13; M2b
+    /// engine scope: planning into non-active contexts, whose instances would
+    /// only be created when the context becomes active, is deferred).
+    #[error("planning requires an `Active` context instance, got state for `{context_id}`")]
+    ContextNotActive {
+        /// The definition of the context instance.
+        context_id: String,
+    },
+    /// The human-task planning context has no parent stage instance.
+    #[error("human task planning context `{context_id}` has no parent stage instance")]
+    ContextWithoutParent {
+        /// The definition of the context instance.
+        context_id: String,
+    },
 }

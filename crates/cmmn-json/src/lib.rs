@@ -69,18 +69,20 @@ pub fn parse_case_definition(json: &str) -> Result<CaseDefinition, JsonError> {
     Ok(def)
 }
 
-/// Restores the in-memory FEEL ASTs of every sentry if-part and plan item
-/// rule condition.
+/// Restores the in-memory FEEL ASTs of every sentry if-part, plan item rule
+/// condition, and applicability rule condition.
 ///
 /// Serialization skips the eagerly parsed AST of an
 /// [`Expression`](cmmn_core::expression::Expression), so a deserialized
-/// definition carries if-parts and rule conditions with no AST. This walks
-/// every sentry in the plan model and every rule in the plan items'
-/// [`PlanItemControl`](cmmn_core::definition::PlanItemControl)s, re-parsing
-/// each via
+/// definition carries if-parts, rule conditions, and applicability rule
+/// conditions with no AST. This walks every sentry in the plan model, every
+/// rule in the plan items'
+/// [`PlanItemControl`](cmmn_core::definition::PlanItemControl)s, and every
+/// [`ApplicabilityRule`](cmmn_core::definition::ApplicabilityRule) condition,
+/// re-parsing each via
 /// [`Expression::parse`](cmmn_core::expression::Expression::parse) and
-/// failing on FEEL syntax errors. The case file model carries no
-/// expressions and needs no rehydration.
+/// failing on FEEL syntax errors. The case file model carries no expressions
+/// and needs no rehydration.
 pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonError> {
     for sentry in def.plan_model.sentries.values_mut() {
         if let Some(if_part) = &mut sentry.if_part {
@@ -120,6 +122,19 @@ pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonErr
                 })?;
             *condition = reparsed;
         }
+    }
+    for rule in def.plan_model.applicability_rules.values_mut() {
+        let Some(condition) = &mut rule.condition else {
+            continue;
+        };
+        let reparsed =
+            Expression::parse(condition.language, condition.source.clone()).map_err(|source| {
+                JsonError::ApplicabilityExpression {
+                    rule_id: rule.id.to_string(),
+                    source,
+                }
+            })?;
+        *condition = reparsed;
     }
     Ok(())
 }
@@ -312,6 +327,9 @@ mod tests {
                 name: "Plan".to_owned(),
                 plan_items: [(root_id, root)].into_iter().collect(),
                 sentries: Default::default(),
+                planning_tables: Default::default(),
+                discretionary_items: Default::default(),
+                applicability_rules: Default::default(),
                 auto_complete: false,
             },
             roles: Default::default(),

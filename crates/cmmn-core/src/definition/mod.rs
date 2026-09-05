@@ -6,6 +6,7 @@ mod event_listener;
 mod milestone;
 mod plan;
 mod plan_item;
+mod planning;
 mod role;
 mod sentry;
 mod stage;
@@ -20,6 +21,9 @@ pub use crate::definition::milestone::MilestoneDefinition;
 pub use crate::definition::plan::CasePlanModel;
 pub use crate::definition::plan_item::{
     Criterion, PlanItemControl, PlanItemDefinition, PlanItemKind, Rule,
+};
+pub use crate::definition::planning::{
+    ApplicabilityRule, DiscretionaryItem, PlanningTable, PlanningTableContext,
 };
 pub use crate::definition::role::Role;
 pub use crate::definition::sentry::{CaseFileItemTransition, OnPart, PlanItemTransition, Sentry};
@@ -128,5 +132,83 @@ pub enum DefinitionError {
     RepetitionRuleNeedsOnPartEntry {
         /// The plan item violating the repetition-rule constraint.
         plan_item_id: String,
+    },
+    /// A planning table references a stage/human task that does not exist as
+    /// a plan item definition.
+    #[error("planning table `{table_id}` references unknown context plan item `{context_id}`")]
+    UnknownPlanningTableContext {
+        /// The planning table holding the dangling reference.
+        table_id: String,
+        /// The missing context plan item definition.
+        context_id: String,
+    },
+    /// A planning table's context plan item is not the required kind
+    /// (a Stage for [`PlanningTableContext::Stage`] contexts, a User task for
+    /// [`PlanningTableContext::HumanTask`] contexts).
+    #[error("planning table `{table_id}` context `{context_id}` must be a {expected}, but is not")]
+    InvalidPlanningTableContext {
+        /// The planning table holding the invalid context.
+        table_id: String,
+        /// The offending context plan item definition.
+        context_id: String,
+        /// The kind the context should have been (`stage` or `user task`).
+        expected: &'static str,
+    },
+    /// Two planning tables claim the same stage/human task as their context;
+    /// a context definition owns at most one planning table.
+    #[error("planning tables `{first_id}` and `{second_id}` share context `{context_id}`")]
+    DuplicatePlanningTableContext {
+        /// The first planning table.
+        first_id: String,
+        /// The second planning table.
+        second_id: String,
+        /// The shared context plan item definition.
+        context_id: String,
+    },
+    /// A planning table references a discretionary item that does not exist.
+    #[error("planning table `{table_id}` references unknown table item `{item_id}`")]
+    UnknownPlanningTableItem {
+        /// The planning table holding the dangling reference.
+        table_id: String,
+        /// The missing table item identifier.
+        item_id: String,
+    },
+    /// A discretionary item references a plan item definition that does not
+    /// exist.
+    #[error("discretionary item `{item_id}` references unknown plan item `{definition_id}`")]
+    UnknownDiscretionaryDefinition {
+        /// The discretionary item holding the dangling reference.
+        item_id: String,
+        /// The missing plan item definition.
+        definition_id: String,
+    },
+    /// A discretionary item references a plan item definition that is not a
+    /// Task (discretionary stages are deferred — see DESIGN.md).
+    #[error(
+        "discretionary item `{item_id}` must reference a Task definition, got `{definition_id}`"
+    )]
+    DiscretionaryDefinitionNotTask {
+        /// The discretionary item with the invalid reference.
+        item_id: String,
+        /// The referenced plan item definition.
+        definition_id: String,
+    },
+    /// A planning table, nested table, or discretionary item references an
+    /// applicability rule that does not exist.
+    #[error("`{owner_id}` references unknown applicability rule `{rule_id}`")]
+    UnknownApplicabilityRule {
+        /// The table/item holding the dangling reference.
+        owner_id: String,
+        /// The missing applicability rule identifier.
+        rule_id: String,
+    },
+    /// A planning table or discretionary item authorizes a role that does
+    /// not exist in the case roles.
+    #[error("`{owner_id}` authorizes unknown role `{role_id}`")]
+    UnknownAuthorizedRole {
+        /// The table/item holding the dangling reference.
+        owner_id: String,
+        /// The missing role identifier.
+        role_id: String,
     },
 }

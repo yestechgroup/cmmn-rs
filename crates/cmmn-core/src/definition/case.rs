@@ -6,9 +6,14 @@ use crate::definition::DefinitionError;
 use crate::definition::case_file::CaseFileModel;
 use crate::definition::plan::CasePlanModel;
 use crate::definition::plan_item::PlanItemKind;
+use crate::definition::planning::{PlanningTable, PlanningTableContext};
 use crate::definition::role::Role;
 use crate::definition::sentry::OnPart;
-use crate::ids::{CaseDefinitionId, CaseFileItemId, PlanItemDefinitionId, RoleId};
+use crate::definition::task::{TaskDefinition, TaskType};
+use crate::ids::{
+    ApplicabilityRuleId, CaseDefinitionId, CaseFileItemId, PlanItemDefinitionId, PlanningTableId,
+    RoleId,
+};
 
 /// The static definition of a case: what can happen.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -30,14 +35,16 @@ impl CaseDefinition {
     ///
     /// Checks the case plan root, stage child references, acyclicity of the
     /// stage and case file hierarchies, criterion/sentry references, sentry
-    /// on-part references, task role references, and rule applicability
-    /// (Table 5.51/5.55).
+    /// on-part references, task role references, rule applicability
+    /// (Table 5.51/5.55), and planning table / discretionary item structure
+    /// (§5.4.9).
     pub fn validate(&self) -> Result<(), DefinitionError> {
         self.validate_plan()?;
         self.validate_sentries()?;
         self.validate_case_file()?;
         self.validate_roles()?;
         self.validate_rules()?;
+        self.validate_planning()?;
         Ok(())
     }
 
@@ -249,6 +256,140 @@ impl CaseDefinition {
         }
         Ok(())
     }
+
+    /// Validates the planning model (§5.4.9): planning table contexts
+    /// reference existing stage/user-task definitions of the right kind,
+    /// table items resolve to existing discretionary items, discretionary
+    /// items reference existing Task definitions, and role /
+    /// applicability-rule references resolve.
+    fn validate_planning(&self) -> Result<(), DefinitionError> {
+        let mut contexts: IndexMap<&str, &PlanningTableId> = IndexMap::new();
+        for table in self.plan_model.planning_tables.values() {
+            let context_id = match &table.context {
+                PlanningTableContext::Stage(id) | PlanningTableContext::HumanTask(id) => id,
+            };
+            if let Some(previous) = contexts.get(context_id.0.as_str()) {
+                return Err(DefinitionError::DuplicatePlanningTableContext {
+                    first_id: previous.to_string(),
+                    second_id: table.id.to_string(),
+                    context_id: context_id.to_string(),
+                });
+            }
+            contexts.insert(&context_id.0, &table.id);
+            self.validate_planning_table_context(table)?;
+            for item_id in &table.items {
+                if !self.plan_model.discretionary_items.contains_key(item_id) {
+                    return Err(DefinitionError::UnknownPlanningTableItem {
+                        table_id: table.id.to_string(),
+                        item_id: item_id.to_string(),
+                    });
+                }
+            }
+            for rule_id in &table.applicability_rules {
+                self.validate_applicability_ref(table.id.to_string(), rule_id)?;
+            }
+            for role_id in &table.authorized_roles {
+                self.validate_authorized_role(table.id.to_string(), role_id)?;
+            }
+        }
+        self.validate_discretionary_items()?;
+        Ok(())
+    }
+    /// Validates that a planning table's context references an existing plan
+    /// item definition of the required kind.
+    fn validate_planning_table_context(
+        &self,
+        table: &PlanningTable,
+    ) -> Result<(), DefinitionError> {
+        let (context_id, expected) = match &table.context {
+            PlanningTableContext::Stage(id) => (id, "stage"),
+            PlanningTableContext::HumanTask(id) => (id, "user task"),
+        };
+        let Some(context) = self.plan_model.plan_items.get(context_id) else {
+            return Err(DefinitionError::UnknownPlanningTableContext {
+                table_id: table.id.to_string(),
+                context_id: context_id.to_string(),
+            });
+        };
+        let is_valid = match &table.context {
+            PlanningTableContext::Stage(_) => matches!(context.kind, PlanItemKind::Stage(_)),
+            PlanningTableContext::HumanTask(_) => matches!(
+                context.kind,
+                PlanItemKind::Task(TaskDefinition {
+                    task_type: TaskType::User,
+                    ..
+                })
+            ),
+        };
+        if !is_valid {
+            return Err(DefinitionError::InvalidPlanningTableContext {
+                table_id: table.id.to_string(),
+                context_id: context_id.to_string(),
+                expected,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the applicability-rule reference of a planning table or
+    /// discretionary item.
+    fn validate_applicability_ref(
+        &self,
+        owner_id: String,
+        rule_id: &ApplicabilityRuleId,
+    ) -> Result<(), DefinitionError> {
+        if self.plan_model.applicability_rules.contains_key(rule_id) {
+            Ok(())
+        } else {
+            Err(DefinitionError::UnknownApplicabilityRule {
+                owner_id,
+                rule_id: rule_id.to_string(),
+            })
+        }
+    }
+
+    /// Validates the authorized-role reference of a planning table or
+    /// discretionary item.
+    fn validate_authorized_role(
+        &self,
+        owner_id: String,
+        role_id: &RoleId,
+    ) -> Result<(), DefinitionError> {
+        if self.roles.contains_key(role_id) {
+            Ok(())
+        } else {
+            Err(DefinitionError::UnknownAuthorizedRole {
+                owner_id,
+                role_id: role_id.to_string(),
+            })
+        }
+    }
+
+    /// Validates discretionary items: definition references resolve to Task
+    /// definitions and role / applicability-rule references resolve.
+    fn validate_discretionary_items(&self) -> Result<(), DefinitionError> {
+        for item in self.plan_model.discretionary_items.values() {
+            let Some(definition) = self.plan_model.plan_items.get(&item.definition_ref) else {
+                return Err(DefinitionError::UnknownDiscretionaryDefinition {
+                    item_id: item.id.to_string(),
+                    definition_id: item.definition_ref.to_string(),
+                });
+            };
+            if !matches!(definition.kind, PlanItemKind::Task(_)) {
+                return Err(DefinitionError::DiscretionaryDefinitionNotTask {
+                    item_id: item.id.to_string(),
+                    definition_id: item.definition_ref.to_string(),
+                });
+            }
+            for rule_id in &item.applicability_rules {
+                self.validate_applicability_ref(item.id.to_string(), rule_id)?;
+            }
+            for role_id in &item.authorized_roles {
+                self.validate_authorized_role(item.id.to_string(), role_id)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Formats the cycle segment of `path` starting at `start` (inclusive),
@@ -375,6 +516,9 @@ pub(crate) mod test_support {
             name: "Case plan".to_owned(),
             plan_items,
             sentries: IndexMap::from([(SentryId::new("sentry_1"), sentry)]),
+            planning_tables: IndexMap::new(),
+            discretionary_items: IndexMap::new(),
+            applicability_rules: IndexMap::new(),
             auto_complete: false,
         };
 

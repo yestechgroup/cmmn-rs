@@ -49,15 +49,19 @@ pub struct CaseInstance {
 }
 
 impl CaseInstance {
-    /// Starts a case: instantiates every plan item definition and case file
-    /// item definition and puts the outermost stage directly into `Active`
-    /// (Table 8.6 `create`).
+    /// Starts a case: instantiates the containment tree of the case plan
+    /// model (the root stage and, recursively, every plan item definition
+    /// referenced by a stage's children) and puts the outermost stage
+    /// directly into `Active` (Table 8.6 `create`).
     ///
-    /// The root stage's direct children are instantiated as `Available`
-    /// records; the *entry decision* (Table 8.7: missing entry criterion =
-    /// TRUE, §8.6.2: ManualActivationRule picks `enable` vs `start`) is left
-    /// to the engine's quiescence loop, because rule expressions are
-    /// evaluated against the case file by `cmmn-engine` — core stays
+    /// Plan item definitions referenced only by discretionary items
+    /// (planning tables, §5.4.9) are deliberately *not* instantiated at case
+    /// start — they obtain instances at run time when a case worker plans
+    /// the discretionary item (they are not part of any stage's children).
+    /// The *entry decision* (Table 8.7: missing entry criterion = TRUE,
+    /// §8.6.2: ManualActivationRule picks `enable` vs `start`) is left to the
+    /// engine's quiescence loop, because rule expressions are evaluated
+    /// against the case file by `cmmn-engine` — core stays
     /// evaluation-agnostic. The same applies to deeper descendants, which
     /// stay dormant until the engine activates their enclosing stage, so
     /// sentry arming remains the engine's concern.
@@ -67,49 +71,56 @@ impl CaseInstance {
             case_file.instantiate(definition_id.clone(), at);
         }
 
-        let mut parent_of_definition: IndexMap<&PlanItemDefinitionId, &PlanItemDefinitionId> =
-            IndexMap::new();
-        for (stage_id, item) in &definition.plan_model.plan_items {
-            if let PlanItemKind::Stage(stage) = &item.kind {
-                for child in &stage.children {
-                    parent_of_definition.insert(child, stage_id);
-                }
-            }
-        }
-
         let root_definition = &definition.plan_model.id;
+        let root_item = definition
+            .plan_model
+            .plan_items
+            .get(root_definition)
+            .expect("validated: the case plan root exists and is a stage");
         let mut plan_items: IndexMap<PlanItemInstanceId, PlanItemInstance> = IndexMap::new();
-        let mut instance_by_definition: IndexMap<&PlanItemDefinitionId, PlanItemInstanceId> =
-            IndexMap::new();
-        for (definition_id, item) in &definition.plan_model.plan_items {
-            let instance = if definition_id == root_definition {
-                PlanItemInstance::new_active(
-                    PlanItemInstanceId::new(new_uuid()),
-                    definition_id.clone(),
-                    kind_class(&item.kind),
-                    at,
-                )
-            } else {
-                PlanItemInstance::new(
-                    PlanItemInstanceId::new(new_uuid()),
-                    definition_id.clone(),
-                    None,
-                    kind_class(&item.kind),
-                    at,
-                )
-            };
-            instance_by_definition.insert(definition_id, instance.id.clone());
-            plan_items.insert(instance.id.clone(), instance);
-        }
-        for (definition_id, parent_definition) in &parent_of_definition {
-            let (Some(instance_id), Some(parent_id)) = (
-                instance_by_definition.get(*definition_id),
-                instance_by_definition.get(*parent_definition),
-            ) else {
+        let root_id = PlanItemInstanceId::new(new_uuid());
+        plan_items.insert(
+            root_id.clone(),
+            PlanItemInstance::new_active(
+                root_id.clone(),
+                root_definition.clone(),
+                kind_class(&root_item.kind),
+                at,
+            ),
+        );
+        // Depth-first walk of the containment tree: every child definition of
+        // an instantiated stage is instantiated as `Available` under it.
+        let mut to_visit: Vec<(PlanItemDefinitionId, PlanItemInstanceId)> =
+            vec![(root_definition.clone(), root_id.clone())];
+        while let Some((definition_id, parent_instance)) = to_visit.pop() {
+            let Some(item) = definition.plan_model.plan_items.get(&definition_id) else {
                 continue;
             };
-            if let Some(instance) = plan_items.get_mut(instance_id) {
-                instance.parent = Some(parent_id.clone());
+            if let PlanItemKind::Stage(stage) = &item.kind {
+                for child in stage.children.iter().rev() {
+                    // A validated definition guarantees every child resolves;
+                    // unvalidated input simply yields no instance for it.
+                    let Some(child_kind) = definition
+                        .plan_model
+                        .plan_items
+                        .get(child)
+                        .map(|child_item| kind_class(&child_item.kind))
+                    else {
+                        continue;
+                    };
+                    let child_id = PlanItemInstanceId::new(new_uuid());
+                    plan_items.insert(
+                        child_id.clone(),
+                        PlanItemInstance::new(
+                            child_id.clone(),
+                            child.clone(),
+                            Some(parent_instance.clone()),
+                            child_kind,
+                            at,
+                        ),
+                    );
+                    to_visit.push((child.clone(), child_id));
+                }
             }
         }
 
@@ -822,6 +833,9 @@ mod tests {
                     (SentryId::new("sentry_s"), sentry_on("sentry_s", "task_a")),
                     (SentryId::new("sentry_m"), sentry_on("sentry_m", "task_b")),
                 ]),
+                planning_tables: IndexMap::new(),
+                discretionary_items: IndexMap::new(),
+                applicability_rules: IndexMap::new(),
                 auto_complete: false,
             },
             roles: IndexMap::new(),
