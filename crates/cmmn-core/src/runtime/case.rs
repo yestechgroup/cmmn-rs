@@ -255,18 +255,29 @@ impl CaseInstance {
         at: DateTime<Utc>,
     ) -> Result<Vec<CaseEvent>, TransitionError> {
         let mut events = Vec::new();
+        // The dispatch_root branches below record their own history entries
+        // inside `dispatch_plan_item_event`; the direct-state branches (a
+        // root-less fault, reactivation of a settled root, close) only push
+        // their domain event here and are recorded at the end. Recording the
+        // dispatch events a second time would duplicate the log (each event
+        // is observable exactly once per transition), so the dispatch
+        // branches flag themselves as already recorded.
+        let mut recorded = false;
         match event {
             CaseTransition::Suspend => {
                 self.require_case_state(&[CaseState::Active])?;
                 self.dispatch_root(PlanItemEvent::Suspend, at, &mut events)?;
+                recorded = true;
             }
             CaseTransition::Resume => {
                 self.require_case_state(&[CaseState::Suspended])?;
                 self.dispatch_root(PlanItemEvent::Resume, at, &mut events)?;
+                recorded = true;
             }
             CaseTransition::Terminate => {
                 self.require_case_state(&[CaseState::Active])?;
                 self.dispatch_root(PlanItemEvent::Terminate, at, &mut events)?;
+                recorded = true;
             }
             CaseTransition::Complete => {
                 self.require_case_state(&[CaseState::Active])?;
@@ -277,6 +288,7 @@ impl CaseInstance {
                     });
                 }
                 self.dispatch_root(PlanItemEvent::Complete, at, &mut events)?;
+                recorded = true;
             }
             CaseTransition::Fault => {
                 self.require_case_state(&[CaseState::Active])?;
@@ -286,6 +298,7 @@ impl CaseInstance {
                     .is_some_and(|state| state == PlanItemState::Active);
                 if root_active {
                     self.dispatch_root(PlanItemEvent::Fault, at, &mut events)?;
+                    recorded = true;
                 } else {
                     self.state = CaseState::Failed;
                     self.failed_at = Some(at);
@@ -307,9 +320,11 @@ impl CaseInstance {
                 match root_state {
                     Some(PlanItemState::Failed) => {
                         self.dispatch_root(PlanItemEvent::Reactivate, at, &mut events)?;
+                        recorded = true;
                     }
                     Some(PlanItemState::Suspended) => {
                         self.dispatch_root(PlanItemEvent::Resume, at, &mut events)?;
+                        recorded = true;
                     }
                     _ => {
                         self.state = CaseState::Active;
@@ -333,7 +348,9 @@ impl CaseInstance {
                 });
             }
         }
-        self.record(events.clone(), at);
+        if !recorded {
+            self.record(events.clone(), at);
+        }
         Ok(events)
     }
 
@@ -1340,5 +1357,44 @@ mod tests {
         let json = serde_json::to_string(&case).unwrap();
         let back: CaseInstance = serde_json::from_str(&json).unwrap();
         assert_eq!(back, case);
+    }
+
+    #[test]
+    fn every_case_level_transition_records_each_event_exactly_once() {
+        // The history is the event log: a transition must append exactly
+        // the events it returns, in order, without duplicates. Case-level
+        // transitions dispatch through `dispatch_plan_item_event`, which
+        // already records; a second record pass at the top level used to
+        // duplicate the whole batch (regression: the persistence layer
+        // notifies consumers with the history slice of an apply).
+        let (mut case, ids) = started_case();
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(1))
+            .unwrap();
+
+        for (label, event) in [
+            ("suspend", CaseTransition::Suspend),
+            ("resume", CaseTransition::Resume),
+            ("terminate", CaseTransition::Terminate),
+        ] {
+            let pre = case.history.len();
+            let events = case.transition(event, t(2)).unwrap();
+            assert!(!events.is_empty(), "{label} produced no events");
+            let appended = &case.history[pre..];
+            assert_eq!(appended.len(), events.len(), "{label} duplicated the log");
+            for (record, returned) in appended.iter().zip(&events) {
+                assert_eq!(record.event, *returned, "{label} reordered the log");
+            }
+        }
+
+        // The direct-state branch (close of a suspended case) records once too.
+        let (mut case, _ids) = started_case();
+        case.transition(CaseTransition::Suspend, t(1)).unwrap();
+        let pre = case.history.len();
+        let events = case.transition(CaseTransition::Close, t(2)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(case.history.len() - pre, 1);
+        for (index, record) in case.history.iter().enumerate() {
+            assert_eq!(record.sequence, index as u64);
+        }
     }
 }

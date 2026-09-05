@@ -287,6 +287,65 @@ enter the event stream; nothing is executed on replay.
   reports not-completed has no M2d completion trigger and will stay `Active`
   — treat non-blocking as "must complete in the invocation" for M2d.
 
+## Persistence & change notifications (M3, cmmn-engine `store`)
+
+The event log is the persistence seam, and the whole running case is the
+unit of persistence: `CaseInstance` (plan items, case file, history) is
+serde, so a repository stores and restores it wholesale and the engine —
+stateless w.r.t. instances — continues a restored case from its history.
+
+- **Repository trait (`CaseRepository`).** `load(case_id)`,
+  `save(case, expected_sequence)`, `delete(case_id)`, `list()`. Saving is a
+  compare-and-swap: the stored per-case **sequence** is the number of
+  records in the stored history (the sequence number the engine would
+  assign next), and `expected_sequence` must match it — `None` creates the
+  case (`AlreadyExists` when stored), `Some` overwrites (`NotFound` when
+  absent, `Conflict { expected, actual }` when stale). Snapshot-based
+  storage is acceptable by design: the trait is the deliverable, and the
+  repository's load is expected to return the case exactly as saved (the
+  sqlite implementation also verifies row↔body consistency, reporting
+  `Corrupt`/`Deserialize` instead of loading a broken case).
+- **Service (`CaseService`)** gives applications one call per operation:
+  `start_case` / `apply_case` run **load → apply → save → notify** against
+  an owned `CaseEngine` and an `Arc<dyn CaseRepository>`. A conflict means
+  another writer won — retry from a fresh load (an `apply_case` reloads
+  every time, so a plain retry suffices).
+- **Change notifications (synchronous).** `CaseEventSubscriber::on_events
+  (case_id, records)` registered on the service (thread-safe registry).
+  Subscribers are invoked in registration order with the exact
+  `[CaseEventRecord]`s the operation appended — after the save succeeded,
+  so they never see unpersisted events (an engine error or a repository
+  conflict leaves them silent) — and per-case sequences are contiguous, so
+  subscribers can order/merge notifications and detect gaps. Embedded and
+  synchronous by design: async fan-out (queues, websockets) is the
+  application's job. A panicking subscriber propagates.
+- **SQLite reference implementation (`SqliteCaseRepository`, feature
+  `sqlite` of cmmn-engine; rusqlite bundled).** One row per case
+  (`cases(case_id TEXT PRIMARY KEY, definition_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL, body TEXT NOT NULL)`, body = case JSON).
+  Overwrites are a single atomic conditional `UPDATE ... WHERE sequence =
+  ?`, so compare-and-swap holds even across separate connections to one
+  database file; the connection is mutex-guarded and a `busy_timeout`
+  absorbs cross-connection lock contention. `open_in_memory()` for tests,
+  `open(path)` for files. Default builds stay lean — `rusqlite` is only
+  compiled with the feature; `cargo test -p cmmn-engine --features sqlite`
+  runs the sqlite suite.
+- **Core bug fixed for the log invariant.** Case-level transitions used to
+  append every emitted event *twice* to the history (the core dispatch
+  records, and `CaseInstance::transition` recorded the returned events a
+  second time). Replay is idempotent, so this was invisible to the
+  state machines — but a change log (and notification subscribers) must
+  observe each event exactly once. `transition` now records only its
+  direct-state branches; each apply appends exactly the events it returns
+  (regression-pinned in `runtime/case.rs`).
+- **Deferred.** An append-only event-sourced store (event rows, replay and
+  upcasting across definition revisions, snapshot compression/pruning) is a
+  larger design and stays out of scope; the snapshot row *is* the store
+  today, and definition/version migration is a manual, explicit re-start of
+  a case on a new engine. No per-event subscriber filtering, no async
+  fan-out in-engine, no clustered/multi-writer coordination beyond SQLite's
+  locking + the sequence CAS.
+
 ## Deferred (M3+)
 
 - Discretionary stages, planning into non-Active contexts (incl.
@@ -301,7 +360,9 @@ enter the event stream; nothing is executed on replay.
   cross-case parameter exchange and non-blocking CaseTasks, DMN evaluation
   in-engine, case-side parameter declarations (`CaseParameter` indirection)
 - `cmmn-cli`, `cmmn-xml` (CMMN 1.1 XSD import), `cmmn-di`
-- Persistence/backends (the event log is the seam)
+- Persistence: event-sourced append-only store, event upcasting and
+  definition/version migration, snapshot compression/pruning, async
+  notification fan-out (see "Persistence & change notifications (M3)")
 
 ## Conventions
 

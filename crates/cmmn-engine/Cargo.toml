@@ -13,6 +13,14 @@ serde_json = { workspace = true }
 indexmap = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[features]
+default = []
+# SQLite-backed reference implementation of `CaseRepository` (bundled SQLite).
+# Off by default to keep `cargo test --workspace` lean; enable with
+# `cargo test -p cmmn-engine --features sqlite`.
+sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]
 cmmn-json = { workspace = true }

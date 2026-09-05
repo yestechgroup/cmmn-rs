@@ -48,6 +48,8 @@ State changes must go through guarded `transition()` methods (state fields are p
 
 `CaseEngine` is stateless w.r.t. instances: sentry on-part accumulation and one-shot consumption are derived by replaying `case.history()`. Consequence: `SentrySatisfied` events MUST be recorded in history or replay breaks. Don't add engine-side mutable state without a persistence story.
 
+The history is the event log: every `start`/`apply` appends exactly the events it returns, in order, exactly once — case-level `transition()` records only its direct-state branches because the dispatch paths already record (a second top-level record used to duplicate every event of case-level transitions; replay is idempotent so state machines never noticed, but notification consumers do). Keep it that way; the persistence layer (`crate::store`, M3) notifies subscribers with the history slice of an apply.
+
 ## Scope discipline (M2)
 
 Deferred features are listed at the bottom of DESIGN.md (discretionary stages, planning into non-Active contexts, timer start triggers, in-flight/supervised composition execution, child-case lifecycle, DMN-in-engine, `*RefExpression`s, XML import, CLI, persistence). Check there before inventing fields.

@@ -22,6 +22,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 dsntk-feel = "0.3"
 dsntk-feel-parser = "0.3"
 dsntk-feel-evaluator = "0.3"
+rusqlite = { version = "0.40", features = ["bundled"] }
 
 cmmn-core = { path = "crates/cmmn-core" }
 cmmn-json = { path = "crates/cmmn-json" }

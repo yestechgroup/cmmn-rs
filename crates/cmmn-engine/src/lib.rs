@@ -14,10 +14,18 @@ pub mod error;
 pub mod executor;
 mod run_state;
 mod scope;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+pub mod store;
 
 pub use crate::action::CaseAction;
 pub use crate::engine::{CaseEngine, PlanningOption};
 pub use crate::error::EngineError;
 pub use crate::executor::{
     ParameterValue, TaskExecutionError, TaskExecutor, TaskRequest, TaskResult,
+};
+#[cfg(feature = "sqlite")]
+pub use crate::sqlite::SqliteCaseRepository;
+pub use crate::store::{
+    CaseEventSubscriber, CaseRepository, CaseService, CaseUpdate, RepoError, ServiceError,
 };
