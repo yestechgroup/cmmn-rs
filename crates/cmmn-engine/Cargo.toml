@@ -1,0 +1,22 @@
+[package]
+name = "cmmn-engine"
+description = "Event-driven CMMN case engine: sentry evaluation, plan item state transitions, case lifecycle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cmmn-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cmmn-json = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

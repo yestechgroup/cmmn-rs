@@ -1,0 +1,108 @@
+//! The static model of a CMMN case ("what can happen"), stored as a flat graph.
+
+mod case;
+mod case_file;
+mod event_listener;
+mod milestone;
+mod plan;
+mod plan_item;
+mod role;
+mod sentry;
+mod stage;
+mod task;
+
+pub use crate::definition::case::CaseDefinition;
+pub use crate::definition::case_file::{
+    CaseFileItemDefinition, CaseFileModel, Multiplicity, PropertyDefinition,
+};
+pub use crate::definition::event_listener::EventListenerDefinition;
+pub use crate::definition::milestone::MilestoneDefinition;
+pub use crate::definition::plan::CasePlanModel;
+pub use crate::definition::plan_item::{Criterion, PlanItemDefinition, PlanItemKind};
+pub use crate::definition::role::Role;
+pub use crate::definition::sentry::{CaseFileItemTransition, OnPart, PlanItemTransition, Sentry};
+pub use crate::definition::stage::StageDefinition;
+pub use crate::definition::task::{PlanningMode, TaskDefinition, TaskType};
+
+use thiserror::Error;
+
+/// An error found while validating a [`CaseDefinition`].
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum DefinitionError {
+    /// The case plan root does not exist among the plan item definitions.
+    #[error("case plan root `{plan_item_id}` does not exist as a plan item")]
+    CasePlanRootMissing {
+        /// The missing root plan item identifier.
+        plan_item_id: String,
+    },
+    /// The case plan root exists but is not a stage.
+    #[error("case plan root `{plan_item_id}` must be a stage")]
+    CasePlanRootNotStage {
+        /// The root plan item identifier.
+        plan_item_id: String,
+    },
+    /// A stage references a child plan item that does not exist.
+    #[error("stage `{stage_id}` references unknown plan item `{child_id}`")]
+    UnknownStageChild {
+        /// The stage holding the dangling reference.
+        stage_id: String,
+        /// The missing child plan item identifier.
+        child_id: String,
+    },
+    /// The stage hierarchy contains a cycle.
+    #[error("stage hierarchy contains a cycle through: {}", item_ids.join(", "))]
+    StageCycle {
+        /// Plan item identifiers forming the cycle.
+        item_ids: Vec<String>,
+    },
+    /// A criterion references a sentry that does not exist.
+    #[error(
+        "criterion `{criterion_id}` on plan item `{plan_item_id}` references unknown sentry `{sentry_id}`"
+    )]
+    UnknownCriterionSentry {
+        /// The plan item holding the criterion.
+        plan_item_id: String,
+        /// The criterion with the dangling reference.
+        criterion_id: String,
+        /// The missing sentry identifier.
+        sentry_id: String,
+    },
+    /// A sentry on-part references a plan item that does not exist.
+    #[error("sentry `{sentry_id}` on-part references unknown plan item `{plan_item_id}`")]
+    UnknownOnPartPlanItem {
+        /// The sentry holding the dangling reference.
+        sentry_id: String,
+        /// The missing plan item identifier.
+        plan_item_id: String,
+    },
+    /// A sentry on-part references a case file item that does not exist.
+    #[error("sentry `{sentry_id}` on-part references unknown case file item `{case_file_item_id}`")]
+    UnknownOnPartCaseFileItem {
+        /// The sentry holding the dangling reference.
+        sentry_id: String,
+        /// The missing case file item identifier.
+        case_file_item_id: String,
+    },
+    /// A case file item references a child that does not exist.
+    #[error("case file item `{parent_id}` references unknown child `{child_id}`")]
+    UnknownCaseFileChild {
+        /// The case file item holding the dangling reference.
+        parent_id: String,
+        /// The missing child case file item identifier.
+        child_id: String,
+    },
+    /// The case file hierarchy contains a cycle.
+    #[error("case file hierarchy contains a cycle through: {}", item_ids.join(", "))]
+    CaseFileCycle {
+        /// Case file item identifiers forming the cycle.
+        item_ids: Vec<String>,
+    },
+    /// A task requires a role that does not exist in the case roles.
+    #[error("plan item `{plan_item_id}` requires unknown role `{role_id}`")]
+    UnknownRole {
+        /// The plan item requiring the role.
+        plan_item_id: String,
+        /// The missing role identifier.
+        role_id: String,
+    },
+}

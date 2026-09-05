@@ -1,0 +1,21 @@
+[package]
+name = "cmmn-core"
+description = "Canonical CMMN metamodel: case definitions, case file model, expressions, runtime instances, state machines and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+dsntk-feel = { workspace = true }
+dsntk-feel-parser = { workspace = true }
+dsntk-feel-evaluator = { workspace = true }
+
+[lints]
+workspace = true

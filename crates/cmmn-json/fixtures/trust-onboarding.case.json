@@ -1,0 +1,510 @@
+{
+  "id": "trust_onboarding_v1",
+  "name": "Trust Onboarding",
+  "case_file_model": {
+    "items": {
+      "trust": {
+        "id": "trust",
+        "name": "Trust",
+        "multiplicity": "One",
+        "children": [
+          "trust_deed",
+          "settlor",
+          "trustees",
+          "beneficiaries"
+        ],
+        "properties": [
+          {
+            "name": "trustName",
+            "type_name": "string"
+          },
+          {
+            "name": "jurisdiction",
+            "type_name": "string"
+          }
+        ]
+      },
+      "trust_deed": {
+        "id": "trust_deed",
+        "name": "Trust Deed",
+        "multiplicity": "ZeroOrOne",
+        "children": [],
+        "properties": [
+          {
+            "name": "deedNumber",
+            "type_name": "string"
+          },
+          {
+            "name": "executionDate",
+            "type_name": "date"
+          }
+        ]
+      },
+      "settlor": {
+        "id": "settlor",
+        "name": "Settlor",
+        "multiplicity": "One",
+        "children": [],
+        "properties": [
+          {
+            "name": "fullName",
+            "type_name": "string"
+          },
+          {
+            "name": "dateOfBirth",
+            "type_name": "date"
+          },
+          {
+            "name": "taxId",
+            "type_name": "string"
+          }
+        ]
+      },
+      "trustees": {
+        "id": "trustees",
+        "name": "Trustees",
+        "multiplicity": "OneOrMore",
+        "children": [
+          "trustee"
+        ],
+        "properties": []
+      },
+      "trustee": {
+        "id": "trustee",
+        "name": "Trustee",
+        "multiplicity": "ZeroOrMore",
+        "children": [],
+        "properties": [
+          {
+            "name": "fullName",
+            "type_name": "string"
+          },
+          {
+            "name": "idNumber",
+            "type_name": "string"
+          }
+        ]
+      },
+      "beneficiaries": {
+        "id": "beneficiaries",
+        "name": "Beneficiaries",
+        "multiplicity": "OneOrMore",
+        "children": [
+          "beneficiary"
+        ],
+        "properties": []
+      },
+      "beneficiary": {
+        "id": "beneficiary",
+        "name": "Beneficiary",
+        "multiplicity": "ZeroOrMore",
+        "children": [],
+        "properties": [
+          {
+            "name": "fullName",
+            "type_name": "string"
+          },
+          {
+            "name": "share",
+            "type_name": "decimal"
+          }
+        ]
+      },
+      "documents": {
+        "id": "documents",
+        "name": "Documents",
+        "multiplicity": "ZeroOrMore",
+        "children": [
+          "document"
+        ],
+        "properties": []
+      },
+      "document": {
+        "id": "document",
+        "name": "Document",
+        "multiplicity": "ZeroOrMore",
+        "children": [],
+        "properties": [
+          {
+            "name": "name",
+            "type_name": "string"
+          },
+          {
+            "name": "mimeType",
+            "type_name": "string"
+          },
+          {
+            "name": "verified",
+            "type_name": "boolean"
+          }
+        ]
+      },
+      "assessments": {
+        "id": "assessments",
+        "name": "Assessments",
+        "multiplicity": "ZeroOrMore",
+        "children": [
+          "kyc_assessment",
+          "risk_assessment_report"
+        ],
+        "properties": []
+      },
+      "kyc_assessment": {
+        "id": "kyc_assessment",
+        "name": "KYC Assessment",
+        "multiplicity": "ZeroOrOne",
+        "children": [],
+        "properties": [
+          {
+            "name": "outcome",
+            "type_name": "string"
+          },
+          {
+            "name": "completedOn",
+            "type_name": "date"
+          }
+        ]
+      },
+      "risk_assessment_report": {
+        "id": "risk_assessment_report",
+        "name": "Risk Assessment Report",
+        "multiplicity": "ZeroOrOne",
+        "children": [],
+        "properties": [
+          {
+            "name": "rating",
+            "type_name": "string"
+          },
+          {
+            "name": "score",
+            "type_name": "decimal"
+          }
+        ]
+      }
+    },
+    "children": [
+      "trust",
+      "documents",
+      "assessments"
+    ]
+  },
+  "plan_model": {
+    "id": "trust_onboarding_plan",
+    "name": "Trust Onboarding Plan",
+    "plan_items": {
+      "trust_onboarding_plan": {
+        "id": "trust_onboarding_plan",
+        "name": "Trust Onboarding Plan",
+        "kind": {
+          "Stage": {
+            "children": [
+              "establish_trust",
+              "verify",
+              "kyc_complete",
+              "risk_assessment"
+            ],
+            "auto_complete": true
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": []
+      },
+      "establish_trust": {
+        "id": "establish_trust",
+        "name": "Establish Trust",
+        "kind": {
+          "Stage": {
+            "children": [
+              "collect_trust_deed",
+              "identify_settlor",
+              "identify_trustees"
+            ],
+            "auto_complete": false
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": []
+      },
+      "collect_trust_deed": {
+        "id": "collect_trust_deed",
+        "name": "Collect Trust Deed",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "relationship_manager",
+            "planning_mode": "None"
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": []
+      },
+      "identify_settlor": {
+        "id": "identify_settlor",
+        "name": "Identify Settlor",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "relationship_manager",
+            "planning_mode": "None"
+          }
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_identify_settlor",
+            "sentry_ref": "sentry_trust_deed_created"
+          }
+        ],
+        "exit_criteria": []
+      },
+      "identify_trustees": {
+        "id": "identify_trustees",
+        "name": "Identify Trustees",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "relationship_manager",
+            "planning_mode": "None"
+          }
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_identify_trustees",
+            "sentry_ref": "sentry_trustees_updated"
+          }
+        ],
+        "exit_criteria": []
+      },
+      "verify": {
+        "id": "verify",
+        "name": "Verify",
+        "kind": {
+          "Stage": {
+            "children": [
+              "verify_identity",
+              "check_documents",
+              "screen_sanctions",
+              "verification_timeout"
+            ],
+            "auto_complete": true
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": []
+      },
+      "verify_identity": {
+        "id": "verify_identity",
+        "name": "Verify Identity",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "kyc_analyst",
+            "planning_mode": "None"
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": [
+          {
+            "id": "crit_verify_identity_exit",
+            "sentry_ref": "sentry_verification_timed_out"
+          }
+        ]
+      },
+      "check_documents": {
+        "id": "check_documents",
+        "name": "Check Documents",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "kyc_analyst",
+            "planning_mode": "None"
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": []
+      },
+      "screen_sanctions": {
+        "id": "screen_sanctions",
+        "name": "Screen Sanctions",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "compliance_officer",
+            "planning_mode": "Manual"
+          }
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_screen_sanctions",
+            "sentry_ref": "sentry_kyc_occurred"
+          }
+        ],
+        "exit_criteria": []
+      },
+      "verification_timeout": {
+        "id": "verification_timeout",
+        "name": "Verification Timeout",
+        "kind": {
+          "EventListener": {
+            "Timer": {
+              "duration_iso": "PT72H"
+            }
+          }
+        },
+        "entry_criteria": [],
+        "exit_criteria": []
+      },
+      "kyc_complete": {
+        "id": "kyc_complete",
+        "name": "KYC Complete",
+        "kind": {
+          "Milestone": {}
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_kyc_complete",
+            "sentry_ref": "sentry_verify_tasks_completed"
+          }
+        ],
+        "exit_criteria": []
+      },
+      "risk_assessment": {
+        "id": "risk_assessment",
+        "name": "Risk Assessment",
+        "kind": {
+          "Stage": {
+            "children": [
+              "enhanced_due_diligence"
+            ],
+            "auto_complete": false
+          }
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_risk_assessment",
+            "sentry_ref": "sentry_kyc_occurred"
+          }
+        ],
+        "exit_criteria": []
+      },
+      "enhanced_due_diligence": {
+        "id": "enhanced_due_diligence",
+        "name": "Enhanced Due Diligence",
+        "kind": {
+          "Task": {
+            "task_type": "User",
+            "required_role": "compliance_officer",
+            "planning_mode": "Automatic"
+          }
+        },
+        "entry_criteria": [
+          {
+            "id": "crit_enhanced_due_diligence",
+            "sentry_ref": "sentry_beneficiaries_updated"
+          }
+        ],
+        "exit_criteria": []
+      }
+    },
+    "sentries": {
+      "sentry_trust_deed_created": {
+        "id": "sentry_trust_deed_created",
+        "on_parts": [
+          {
+            "CaseFileItem": {
+              "source": "trust_deed",
+              "transition": "Create"
+            }
+          }
+        ],
+        "if_part": null
+      },
+      "sentry_trustees_updated": {
+        "id": "sentry_trustees_updated",
+        "on_parts": [
+          {
+            "CaseFileItem": {
+              "source": "trustees",
+              "transition": "Update"
+            }
+          }
+        ],
+        "if_part": {
+          "language": "Feel",
+          "source": "count(trustees) > 0"
+        }
+      },
+      "sentry_verify_tasks_completed": {
+        "id": "sentry_verify_tasks_completed",
+        "on_parts": [
+          {
+            "PlanItem": {
+              "source": "verify_identity",
+              "event": "Complete"
+            }
+          },
+          {
+            "PlanItem": {
+              "source": "check_documents",
+              "event": "Complete"
+            }
+          }
+        ],
+        "if_part": null
+      },
+      "sentry_kyc_occurred": {
+        "id": "sentry_kyc_occurred",
+        "on_parts": [
+          {
+            "PlanItem": {
+              "source": "kyc_complete",
+              "event": "Occur"
+            }
+          }
+        ],
+        "if_part": null
+      },
+      "sentry_beneficiaries_updated": {
+        "id": "sentry_beneficiaries_updated",
+        "on_parts": [
+          {
+            "CaseFileItem": {
+              "source": "beneficiaries",
+              "transition": "Update"
+            }
+          }
+        ],
+        "if_part": {
+          "language": "Feel",
+          "source": "count(beneficiaries) > 0"
+        }
+      },
+      "sentry_verification_timed_out": {
+        "id": "sentry_verification_timed_out",
+        "on_parts": [
+          {
+            "PlanItem": {
+              "source": "verification_timeout",
+              "event": "Occur"
+            }
+          }
+        ],
+        "if_part": null
+      }
+    },
+    "auto_complete": true
+  },
+  "roles": {
+    "relationship_manager": {
+      "id": "relationship_manager",
+      "name": "Relationship Manager"
+    },
+    "kyc_analyst": {
+      "id": "kyc_analyst",
+      "name": "KYC Analyst"
+    },
+    "compliance_officer": {
+      "id": "compliance_officer",
+      "name": "Compliance Officer"
+    }
+  }
+}
