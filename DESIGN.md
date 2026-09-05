@@ -357,6 +357,31 @@ stateless w.r.t. instances — continues a restored case from its history.
   `open(path)` for files. Default builds stay lean — `rusqlite` is only
   compiled with the feature; `cargo test -p cmmn-engine --features sqlite`
   runs the sqlite suite.
+- **Plan item state interchange: the bare `state` string, not per-instance
+  restingstate envelopes.** Plan item instances still persist their machine
+  state as the byte-compatible `"state":"Available"`-style field (the serde
+  shape the pre-restingstate enum produced), even though the lifecycles are
+  now restingstate machines. This is a deliberate format decision: the
+  current machines are flat, atomic, delay-free, and declare no context
+  fields, so a restingstate persisted snapshot of one has no *behavioral*
+  content beyond its `value` — `history` is always empty (no history
+  pseudostates), `context` is `{}`, and `entry_times` is never consulted
+  (no `delay_ms` transitions; the fresh-interpreter value is a constant).
+  Switching the repository body to per-instance versioned envelopes would
+  therefore pad every stored plan item with ~5 (constant/empty) keys for no
+  information.
+  The seam is instead `PlanItemInstance::restingstate_snapshot` /
+  `restore_restingstate_snapshot`: produce/consume a restingstate persisted
+  snapshot of an instance's machine state through the class machine's
+  `Interpreter`, validated on restore by `Interpreter::restore_persisted`
+  (rejects unknown state values, wrong version, invalid `history`/
+  `entry_times` — the strict-load mirror of the serde `state` field). This
+  proves today that the persistence boundary roundtrips losslessly through
+  restingstate's own format — so a future machine that genuinely needs
+  `history`/`entry_times`/context (compound or history states, after-delays)
+  switches the interchange to these envelopes without re-plumbing — while
+  keeping every stored case lean. Roundtrip and corruption tests live in
+  `crates/cmmn-core/src/runtime/plan_item.rs`.
 - **Core bug fixed for the log invariant.** Case-level transitions used to
   append every emitted event *twice* to the history (the core dispatch
   records, and `CaseInstance::transition` recorded the returned events a
@@ -455,6 +480,25 @@ legality-and-target decision to a fresh `xstate_core::Interpreter` via
   pre-restingstate hand-rolled tables. `PlanItemState` stays the typed projection
   the engine matches on; `parentResume` (dynamic target, Table 8.9 note 2),
   `create`, and `close` remain in code, as do all case-level transitions.
+- **Persisted snapshots: kept at arm's length while the machines are flat.**
+  The interpreter's `history` (history-pseudostate memory) and `entry_times`
+  (delay arming) maps are *interpreter* state, and a `PlanItemInstance` keeps
+  only the resulting atomic `StateValue` — each `transition` uses a fresh
+  interpreter, so no per-instance interpreter bookkeeping survives. Because the
+  flat machines never consult that bookkeeping, the instance's machine state is
+  exactly its atomic value, which is why the persisted interchange format stays
+  the bare `state` string (see "Persistence & change notifications (M3)"). The
+  restingstate seam — `PlanItemInstance::restingstate_snapshot` /
+  `restore_restingstate_snapshot` — produces and consumes the versioned
+  `{value, context, history, entry_times, version}` envelope through a real
+  `Interpreter` of the class machine: `restore_restingstate_snapshot` routes
+  the snapshot through `Interpreter::restore_persisted`, so an unknown state
+  value (including a state of the *other* lifecycle class), an unsupported
+  `version`, and invalid `history`/`entry_times` are all rejected exactly as
+  restingstate rejects them — the persisted-snapshot mirror of the strict
+  `state`-field deserializer. A future machine that genuinely needs
+  restingstate-side history/entry times (delays, compound/history states)
+  roundtrips through this same envelope with no new plumbing.
 - **Sentry if-parts are deliberately NOT evaluated through restingstate guards.**
   `GuardRegistry::evaluate` is a *total* predicate (`Fn(&Value, &Value) -> bool`;
   a missing guard defaults TRUE; combinators are and/or/not) with no error

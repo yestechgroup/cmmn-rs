@@ -1,6 +1,7 @@
 //! A runtime instance of a plan item, with its guarded state machine.
 
 use chrono::{DateTime, Utc};
+use xstate_core::interpreter::PersistError;
 use xstate_core::{ActionRegistry, GuardRegistry, Interpreter, MockClock, StateValue};
 
 use crate::definition::PlanItemTransition;
@@ -111,6 +112,79 @@ impl PlanItemInstance {
     /// Whether the instance is in a terminal state (`Completed`, `Terminated`).
     pub fn is_terminal(&self) -> bool {
         self.state().is_terminal()
+    }
+
+    /// Produces a restingstate *persisted snapshot* of this instance's machine
+    /// state: the versioned envelope `{value, context, history, entry_times,
+    /// version}` that [`xstate_core::Interpreter::persisted_snapshot`] emits
+    /// for an interpreter of the instance's lifecycle machine sitting at the
+    /// current [`StateValue`].
+    ///
+    /// The envelope is produced through a fresh [`Interpreter`] of the class
+    /// machine — the same shape [`PlanItemInstance::transition`] builds — so it
+    /// is exactly what restingstate persists. For the current flat lifecycles
+    /// the content beyond `value` is inert: the machines declare no context
+    /// fields, no history pseudostates, and no `delay_ms` transitions, so
+    /// `context` is `{}`, `history` is `{}`, and restingstate never consults
+    /// `entry_times`. The `value` (the atomic state, e.g. `"Active"`) is the
+    /// one piece of machine state an instance carries, and `restore_persisted`
+    /// validates it against the machine on restore (see
+    /// [`PlanItemInstance::restore_restingstate_snapshot`]).
+    ///
+    /// This is the restingstate seam of the persistence boundary: a future
+    /// lifecycle machine that keeps restingstate-side history/entry times
+    /// (delays, compound or history states) roundtrips losslessly through this
+    /// same envelope. The repository's on-disk format deliberately does *not*
+    /// switch to per-instance envelopes while the machines are flat (DESIGN.md
+    /// "Persistence"), so the whole-instance serde `state` field remains the
+    /// interchange format and this method is the restingstate-faithful
+    /// projection that exercises the boundary.
+    pub fn restingstate_snapshot(&self) -> serde_json::Value {
+        let interpreter = Interpreter::new(machine_for(self.kind_class).clone());
+        interpreter.persisted_snapshot(&self.state, &serde_json::json!({}))
+    }
+
+    /// Restores this instance's machine state from a restingstate *persisted
+    /// snapshot*, validating `snapshot` against the instance's lifecycle
+    /// machine.
+    ///
+    /// Delegates to [`xstate_core::Interpreter::restore_persisted`] over a
+    /// fresh interpreter of the class machine, which rejects an unsupported
+    /// snapshot `version` ([`PersistError::UnsupportedVersion`]), a missing
+    /// `value` ([`PersistError::MissingValue`]), a `value` that is not a state
+    /// of the machine ([`PersistError::InvalidStateValue`] — including an
+    /// atomic name this instance's lifecycle never produces, e.g. `Enabled` on
+    /// a Milestone/EventListener machine), and malformed or machine-invalid
+    /// `history`/`entry_times` ([`PersistError::InvalidHistory`],
+    /// [`PersistError::InvalidEntryTimes`], [`PersistError::HistoryTargetInvalid`]).
+    /// On success the validated machine value is adopted as the instance's
+    /// state. This mirrors the strict-load property of the serde `state` field
+    /// (`crate::state_machine::deserialize_plan_item_state`): a corrupt
+    /// persisted snapshot fails to restore instead of silently projecting to a
+    /// wrong state.
+    ///
+    /// CMMN side data — the instance id, lifecycle timestamps, and the
+    /// pre-suspension memory behind Table 8.9 note 2 (`parentResume`) — is
+    /// **not** part of the restingstate envelope and is left untouched; a full
+    /// instance restore (the repository path) keeps using whole-instance serde,
+    /// of which this method is the machine-state projection.
+    pub fn restore_restingstate_snapshot(
+        &mut self,
+        snapshot: &serde_json::Value,
+    ) -> Result<(), PersistError> {
+        let interpreter = Interpreter::new(machine_for(self.kind_class).clone());
+        let (state, _context) = interpreter.restore_persisted(snapshot)?;
+        // `restore_persisted` already validated `state` against the machine's
+        // state nodes (which are exactly the lifecycle states of the class);
+        // keep the typed projection as a final gate so only states the engine
+        // can name are ever adopted.
+        let Some(state) = value_to_cmmn_state(&state) else {
+            return Err(PersistError::InvalidStateValue(format!(
+                "state value {state:?} is not a plan item lifecycle state"
+            )));
+        };
+        self.state = cmmn_state_to_value(state);
+        Ok(())
     }
 
     /// Applies a guarded transition.
@@ -620,6 +694,192 @@ mod tests {
                 "corrupt state must not deserialize: {corrupt}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Restingstate persisted-snapshot seam (DESIGN.md "Persistence"):
+    // PlanItemInstance::restingstate_snapshot / restore_restingstate_snapshot
+    // -----------------------------------------------------------------------
+
+    /// The restingstate snapshot of `item` roundtrips through restingstate's
+    /// own `restore_persisted`: value + context come back unchanged, and an
+    /// interpreter restored from the serialized envelope re-persists the very
+    /// same snapshot (serialize → restore → serialize idempotence).
+    fn assert_snapshot_roundtrips(item: &PlanItemInstance) {
+        let snapshot = item.restingstate_snapshot();
+        assert_eq!(snapshot["version"].as_u64(), Some(1));
+        assert_eq!(snapshot["context"], serde_json::json!({}));
+        // Serialize to text and back, then restore on the class machine.
+        let text = serde_json::to_string(&snapshot).unwrap();
+        let reparsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reparsed, snapshot);
+        let interpreter = Interpreter::new(machine_for(item.kind_class).clone());
+        let (value, context) = interpreter.restore_persisted(&reparsed).unwrap();
+        assert_eq!(
+            value,
+            cmmn_state_to_value(item.state()),
+            "restored machine value equals the instance's current state"
+        );
+        assert_eq!(context, serde_json::json!({}));
+        // The restored interpreter re-persists the identical envelope.
+        assert_eq!(interpreter.persisted_snapshot(&value, &context), snapshot);
+    }
+
+    #[test]
+    fn restingstate_snapshot_roundtrips_in_every_lifecycle_state() {
+        // Stage/Task (Table 8.8): all eight states reached via legal
+        // transitions, plus the root-style Active start.
+        let setups: &[(PlanItemState, &[PlanItemEvent])] = &[
+            (PlanItemState::Available, &[]),
+            (PlanItemState::Enabled, &[PlanItemEvent::Enable]),
+            (PlanItemState::Active, &[PlanItemEvent::Start]),
+            (
+                PlanItemState::Disabled,
+                &[PlanItemEvent::Enable, PlanItemEvent::Disable],
+            ),
+            (
+                PlanItemState::Suspended,
+                &[PlanItemEvent::Start, PlanItemEvent::Suspend],
+            ),
+            (
+                PlanItemState::Failed,
+                &[PlanItemEvent::Start, PlanItemEvent::Fault],
+            ),
+            (
+                PlanItemState::Completed,
+                &[PlanItemEvent::Start, PlanItemEvent::Complete],
+            ),
+            (
+                PlanItemState::Terminated,
+                &[PlanItemEvent::Start, PlanItemEvent::Terminate],
+            ),
+        ];
+        for (expected, events) in setups {
+            let mut item = task();
+            drive(&mut item, events, 0);
+            assert_eq!(item.state(), *expected);
+            assert_snapshot_roundtrips(&item);
+        }
+        // Milestone/EventListener (Table 8.11): the four lifecycle states.
+        let setups: &[(PlanItemState, &[PlanItemEvent])] = &[
+            (PlanItemState::Available, &[]),
+            (PlanItemState::Suspended, &[PlanItemEvent::Suspend]),
+            (PlanItemState::Completed, &[PlanItemEvent::Occur]),
+            (PlanItemState::Terminated, &[PlanItemEvent::Terminate]),
+        ];
+        for (expected, events) in setups {
+            let mut item = milestone();
+            drive(&mut item, events, 0);
+            assert_eq!(item.state(), *expected);
+            assert_snapshot_roundtrips(&item);
+        }
+    }
+
+    #[test]
+    fn restore_restingstate_snapshot_adopts_the_validated_machine_value() {
+        let mut source = task();
+        drive(
+            &mut source,
+            &[PlanItemEvent::Enable, PlanItemEvent::ManualStart],
+            0,
+        );
+        assert_eq!(source.state(), PlanItemState::Active);
+        let snapshot = source.restingstate_snapshot();
+
+        // A fresh instance adopts the restored machine value...
+        let mut target = task();
+        assert_eq!(target.state(), PlanItemState::Available);
+        target.restore_restingstate_snapshot(&snapshot).unwrap();
+        assert_eq!(target.state(), PlanItemState::Active);
+        // ...and keeps working from the adopted state.
+        drive(&mut target, &[PlanItemEvent::Complete], 10);
+        assert_eq!(target.state(), PlanItemState::Completed);
+
+        // A corrupt snapshot is rejected and leaves the instance untouched.
+        let mut corrupt = snapshot;
+        corrupt["value"] = serde_json::json!("Banana");
+        assert!(matches!(
+            target.restore_restingstate_snapshot(&corrupt),
+            Err(PersistError::InvalidStateValue(_))
+        ));
+        assert_eq!(target.state(), PlanItemState::Completed);
+    }
+
+    #[test]
+    fn restore_rejects_unknown_states_wrong_version_and_invalid_machine_data() {
+        let mut item = task();
+        drive(&mut item, &[PlanItemEvent::Start], 0); // Active
+        let snapshot = item.restingstate_snapshot();
+        let class_machine = || Interpreter::new(machine_for(PlanItemKindClass::StageTask).clone());
+
+        // Unknown state name — the mirror of the strict-load property (the
+        // serde `state` field rejects "Banana" at deserialize time the same
+        // way).
+        let mut corrupt = snapshot.clone();
+        corrupt["value"] = serde_json::json!("Banana");
+        assert!(matches!(
+            class_machine().restore_persisted(&corrupt),
+            Err(PersistError::InvalidStateValue(_))
+        ));
+        assert!(matches!(
+            item.restore_restingstate_snapshot(&corrupt),
+            Err(PersistError::InvalidStateValue(_))
+        ));
+
+        // Unsupported snapshot version.
+        let mut corrupt = snapshot.clone();
+        corrupt["version"] = serde_json::json!(2);
+        assert!(matches!(
+            class_machine().restore_persisted(&corrupt),
+            Err(PersistError::UnsupportedVersion(2))
+        ));
+
+        // Missing value.
+        let mut corrupt = snapshot.clone();
+        corrupt.as_object_mut().unwrap().remove("value");
+        assert!(matches!(
+            class_machine().restore_persisted(&corrupt),
+            Err(PersistError::MissingValue)
+        ));
+
+        // Malformed history (must be an object mapping node names to recorded
+        // state values).
+        let mut corrupt = snapshot.clone();
+        corrupt["history"] = serde_json::json!("not-a-history-map");
+        assert!(matches!(
+            class_machine().restore_persisted(&corrupt),
+            Err(PersistError::InvalidHistory(_))
+        ));
+
+        // History recording a state the machine cannot hold: the flat states
+        // are atomic leaves with no children scope (the machines declare no
+        // history pseudostates), so any recorded value is invalid.
+        let mut corrupt = snapshot.clone();
+        corrupt["history"] = serde_json::json!({ "Available": "Active" });
+        assert!(matches!(
+            class_machine().restore_persisted(&corrupt),
+            Err(PersistError::HistoryTargetInvalid(_))
+        ));
+
+        // Malformed entry_times (values are u64 milliseconds).
+        let mut corrupt = snapshot.clone();
+        corrupt["entry_times"] = serde_json::json!({ "Active": "soon" });
+        assert!(matches!(
+            class_machine().restore_persisted(&corrupt),
+            Err(PersistError::InvalidEntryTimes(_))
+        ));
+
+        // A value of the *other* lifecycle machine is not a state of this one:
+        // "Enabled" (Stage/Task, Table 8.8) does not exist on the
+        // Milestone/EventListener machine (Table 8.11).
+        let mut milestone_snapshot = snapshot;
+        milestone_snapshot["value"] = serde_json::json!("Enabled");
+        let mut milestone_item = milestone();
+        assert!(matches!(
+            milestone_item.restore_restingstate_snapshot(&milestone_snapshot),
+            Err(PersistError::InvalidStateValue(_))
+        ));
+        assert_eq!(milestone_item.state(), PlanItemState::Available);
     }
 
     #[test]
