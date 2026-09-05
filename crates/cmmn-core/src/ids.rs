@@ -103,6 +103,84 @@ pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Allocates fresh identifiers for runtime instances
+/// (`PlanItemInstanceId`s and `CaseFileItemInstanceId`s).
+///
+/// Instance creation — `CaseInstance::start`'s containment-tree
+/// instantiation, repetition successors, and planned occurrences — used to
+/// mint UUIDv4 ids directly (`new_uuid`), which made every run's instance
+/// ids and event log unique even when everything else was identical. An
+/// injected allocator makes the ids a *parameter* of a run instead: the
+/// engine's decisions never depend on the concrete id strings (the replay
+/// invariant), so feeding a deterministic allocator (e.g.
+/// [`SequentialAllocator`]) produces fully reproducible instances and event
+/// logs — the basis for golden tests, replay-based debugging, and
+/// deterministic persistence round-trips.
+///
+/// The allocator is a plumbing parameter only; it is never stored on the
+/// case (a serialized `CaseInstance` must stay free of allocation state).
+/// Create a fresh one per deterministic run. When continuing a *loaded*
+/// case (restored from a persisted snapshot), the allocator must resume the
+/// numbering where the snapshot left off: with a [`SequentialAllocator`]
+/// that is the number of instance ids the snapshot already holds (its plan
+/// item + case file item instances), so freshly minted ids keep the
+/// original numbering instead of colliding with existing ones.
+pub trait IdAllocator {
+    /// Returns the next fresh identifier.
+    fn new_id(&mut self) -> String;
+}
+
+/// The default allocator: UUIDv4 strings (globally unique, non-deterministic).
+///
+/// This is what the allocator-free entry points (`CaseInstance::start`,
+/// `CaseInstance::create_plan_item_instance`, and the engine's plain
+/// `start`/`apply` methods) use, so existing callers keep minting UUIDs
+/// exactly as before.
+#[derive(Debug, Clone, Default)]
+pub struct UuidAllocator;
+
+impl IdAllocator for UuidAllocator {
+    fn new_id(&mut self) -> String {
+        new_uuid()
+    }
+}
+
+/// A deterministic allocator issuing `"id-0"`, `"id-1"`, ... in allocation
+/// order.
+///
+/// Two runs fed with fresh sequential allocators mint identical ids and —
+/// because engine decisions are id-independent — produce byte-identical
+/// cases and histories (pinned by the replay determinism tests). Useful for
+/// reproducible runs, golden fixtures, and deterministic test scenarios.
+#[derive(Debug, Clone, Default)]
+pub struct SequentialAllocator {
+    next: u64,
+}
+
+impl SequentialAllocator {
+    /// An allocator whose next fresh id is `"id-{start}"`.
+    ///
+    /// To continue a persisted case deterministically, seed it with the
+    /// number of instance ids the snapshot already holds
+    /// (`plan_items + case_file items` of the loaded case).
+    pub fn starting_at(start: u64) -> Self {
+        Self { next: start }
+    }
+
+    /// The number of ids issued so far (== the next issued number).
+    pub fn issued(&self) -> u64 {
+        self.next
+    }
+}
+
+impl IdAllocator for SequentialAllocator {
+    fn new_id(&mut self) -> String {
+        let id = format!("id-{}", self.next);
+        self.next += 1;
+        id
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

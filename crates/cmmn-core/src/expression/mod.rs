@@ -7,19 +7,70 @@
 
 mod scope;
 
-pub use scope::{feel_scope_from_json, feel_value_to_json};
+pub use scope::{ScopeError, feel_scope_from_json, feel_value_to_json};
 
+use std::fmt;
 use std::sync::Arc;
 
 use dsntk_feel::FeelScope;
 use dsntk_feel::values::Value;
+use serde::de::Visitor;
 use thiserror::Error;
 
 /// The expression language of an [`Expression`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+///
+/// Only FEEL is supported by this engine build. The language is stored as
+/// data (it round-trips through JSON as a plain string) so that definitions
+/// written against other languages are *recognized and rejected* at parse
+/// time with [`ExpressionError::UnsupportedLanguage`] instead of being
+/// silently parsed as FEEL; a language name other than `Feel` is carried
+/// verbatim in [`ExpressionLanguage::Unsupported`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExpressionLanguage {
     /// FEEL (Friendly Enough Expression Language), as defined by DMN 1.x.
     Feel,
+    /// A recognized-by-name language this build does not support.
+    Unsupported(String),
+}
+
+impl fmt::Display for ExpressionLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExpressionLanguage::Feel => f.write_str("Feel"),
+            ExpressionLanguage::Unsupported(name) => f.write_str(name),
+        }
+    }
+}
+
+/// Serializes as a plain string (`"Feel"` for FEEL, the raw name otherwise)
+/// — byte-identical to the previous derive for every supported value.
+impl serde::Serialize for ExpressionLanguage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+/// Accepts any string: `"Feel"` becomes [`ExpressionLanguage::Feel`], any
+/// other name becomes [`ExpressionLanguage::Unsupported`] (so an unsupported
+/// language survives deserialization and is rejected later, at parse time,
+/// with [`ExpressionError::UnsupportedLanguage`]).
+impl<'de> serde::Deserialize<'de> for ExpressionLanguage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LanguageVisitor;
+        impl<'de> Visitor<'de> for LanguageVisitor {
+            type Value = ExpressionLanguage;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an expression language name string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(match value {
+                    "Feel" => ExpressionLanguage::Feel,
+                    other => ExpressionLanguage::Unsupported(other.to_owned()),
+                })
+            }
+        }
+        deserializer.deserialize_str(LanguageVisitor)
+    }
 }
 
 /// An error produced while parsing or evaluating an [`Expression`].
@@ -87,11 +138,22 @@ impl PartialEq for Expression {
 
 impl Expression {
     /// Parses `source` in `language`, failing early on syntax errors.
+    ///
+    /// The language is checked, not ignored: an unsupported language
+    /// (anything but [`ExpressionLanguage::Feel`]) is rejected with
+    /// [`ExpressionError::UnsupportedLanguage`] before any parsing happens.
     pub fn parse(
         language: ExpressionLanguage,
         source: impl Into<String>,
     ) -> Result<Self, ExpressionError> {
         let source = source.into();
+        let unsupported = match &language {
+            ExpressionLanguage::Feel => false,
+            ExpressionLanguage::Unsupported(_) => true,
+        };
+        if unsupported {
+            return Err(ExpressionError::UnsupportedLanguage { language });
+        }
         let ast = parse_feel(&source)?;
         Ok(Self {
             language,
@@ -144,6 +206,14 @@ impl Expression {
     /// A traced evaluation failure (a null carrying a message) is reported
     /// as [`ExpressionError::Evaluation`].
     pub fn evaluate(&self, scope: &FeelScope) -> Result<Value, ExpressionError> {
+        match &self.language {
+            ExpressionLanguage::Feel => {}
+            ExpressionLanguage::Unsupported(_) => {
+                return Err(ExpressionError::UnsupportedLanguage {
+                    language: self.language.clone(),
+                });
+            }
+        }
         let node =
             dsntk_feel_parser::parse_expression(scope, &self.source, false).map_err(|err| {
                 ExpressionError::Parse {
@@ -191,6 +261,48 @@ mod tests {
         assert_eq!(json, "\"Feel\"");
         let back: ExpressionLanguage = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ExpressionLanguage::Feel);
+    }
+
+    #[test]
+    fn unsupported_language_names_roundtrip_as_strings() {
+        // A definition written against another language survives
+        // deserialization (so it can be reported) and serializes back to the
+        // same plain string.
+        let language = ExpressionLanguage::Unsupported("http://example.org/EL".to_owned());
+        let json = serde_json::to_string(&language).unwrap();
+        assert_eq!(json, "\"http://example.org/EL\"");
+        let back: ExpressionLanguage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, language);
+        assert_eq!(back.to_string(), "http://example.org/EL");
+    }
+
+    #[test]
+    fn parse_rejects_unsupported_languages() {
+        let error = Expression::parse(ExpressionLanguage::Unsupported("Java".to_owned()), "x > 0")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ExpressionError::UnsupportedLanguage { ref language } if *language
+                == ExpressionLanguage::Unsupported("Java".to_owned())
+        ));
+    }
+
+    #[test]
+    fn evaluation_rejects_unsupported_languages() {
+        // A deserialized expression (no AST) with a non-FEEL language is
+        // rejected at evaluation instead of being silently parsed as FEEL.
+        let expression: Expression = serde_json::from_value(json!({
+            "language": "Javascript",
+            "source": "1 + 1"
+        }))
+        .unwrap();
+        let scope = scope();
+        let error = expression.evaluate_bool(&scope).unwrap_err();
+        assert!(matches!(
+            error,
+            ExpressionError::UnsupportedLanguage { ref language }
+                if *language == ExpressionLanguage::Unsupported("Javascript".to_owned())
+        ));
     }
 
     #[test]

@@ -37,6 +37,18 @@ pub enum TransitionError {
         /// The unknown identifier.
         id: String,
     },
+    /// An engine-derived event was recorded into a case it does not belong
+    /// to (a programming error in the caller of
+    /// [`CaseInstance::record_engine_event`](crate::runtime::CaseInstance::record_engine_event);
+    /// events carry their own case id and the history of a case must only
+    /// ever hold its own events).
+    #[error("cannot record an event of case `{event_case}` into case `{case}`")]
+    EventCaseMismatch {
+        /// The case the event belongs to.
+        event_case: String,
+        /// The case it was recorded into.
+        case: String,
+    },
     /// The operation requires an active case (e.g. dispatching to plan items
     /// of a suspended case, or writing to the case file of a closed case).
     #[error("case is not active (current state: `{current}`)")]

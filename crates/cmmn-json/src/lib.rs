@@ -74,7 +74,7 @@ pub fn parse_case_definition(json: &str) -> Result<CaseDefinition, JsonError> {
 /// transformation.
 ///
 /// Serialization skips the eagerly parsed AST of an
-/// [`Expression`](cmmn_core::expression::Expression), so a deserialized
+/// [`Expression`], so a deserialized
 /// definition carries if-parts, rule conditions, applicability rule
 /// conditions, and mapping transformations with no AST. This walks every
 /// sentry in the plan model, every rule in the plan items'
@@ -88,12 +88,10 @@ pub fn parse_case_definition(json: &str) -> Result<CaseDefinition, JsonError> {
 pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonError> {
     for sentry in def.plan_model.sentries.values_mut() {
         if let Some(if_part) = &mut sentry.if_part {
-            let reparsed =
-                Expression::parse(if_part.language, if_part.source.clone()).map_err(|source| {
-                    JsonError::Expression {
-                        sentry_id: sentry.id.to_string(),
-                        source,
-                    }
+            let reparsed = Expression::parse(if_part.language.clone(), if_part.source.clone())
+                .map_err(|source| JsonError::Expression {
+                    sentry_id: sentry.id.to_string(),
+                    source,
                 })?;
             *if_part = reparsed;
         }
@@ -116,7 +114,7 @@ pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonErr
             let Some(condition) = &mut rule.condition else {
                 continue;
             };
-            let reparsed = Expression::parse(condition.language, condition.source.clone())
+            let reparsed = Expression::parse(condition.language.clone(), condition.source.clone())
                 .map_err(|source| JsonError::RuleExpression {
                     plan_item_id: item.id.to_string(),
                     rule: name,
@@ -129,12 +127,10 @@ pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonErr
         let Some(condition) = &mut rule.condition else {
             continue;
         };
-        let reparsed =
-            Expression::parse(condition.language, condition.source.clone()).map_err(|source| {
-                JsonError::ApplicabilityExpression {
-                    rule_id: rule.id.to_string(),
-                    source,
-                }
+        let reparsed = Expression::parse(condition.language.clone(), condition.source.clone())
+            .map_err(|source| JsonError::ApplicabilityExpression {
+                rule_id: rule.id.to_string(),
+                source,
             })?;
         *condition = reparsed;
     }
@@ -149,14 +145,15 @@ pub fn rehydrate_case_definition(def: &mut CaseDefinition) -> Result<(), JsonErr
             let Some(transformation) = &mut mapping.transformation else {
                 continue;
             };
-            let reparsed =
-                Expression::parse(transformation.language, transformation.source.clone()).map_err(
-                    |source| JsonError::TransformationExpression {
-                        plan_item_id: item.id.to_string(),
-                        parameter: mapping.parameter.clone(),
-                        source,
-                    },
-                )?;
+            let reparsed = Expression::parse(
+                transformation.language.clone(),
+                transformation.source.clone(),
+            )
+            .map_err(|source| JsonError::TransformationExpression {
+                plan_item_id: item.id.to_string(),
+                parameter: mapping.parameter.clone(),
+                source,
+            })?;
             *transformation = reparsed;
         }
     }

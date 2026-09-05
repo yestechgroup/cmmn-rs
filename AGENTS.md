@@ -5,12 +5,17 @@ Rust workspace (edition 2024), CMMN 1.1 case engine. Three crates: `cmmn-core` (
 ## Commands
 
 ```sh
-cargo test --workspace                          # full suite (~208 tests, fast, no services)
+cargo test --workspace                          # full suite (~233 tests, fast, no services)
 cargo test -p cmmn-engine                       # one crate (unit + E2E)
+cargo test -p cmmn-engine --test replay_invariant   # determinism + reload-equivalence property walks (seeded, no proptest)
 cargo test -p cmmn-engine --test trust_onboarding_e2e   # the E2E scenario only
 cargo test -p cmmn-engine --test loan_approval_e2e     # the M2d composition E2E (mock executor)
-cargo clippy --workspace --all-targets && cargo fmt --check
+cargo clippy --workspace --lib -- -D warnings && cargo clippy --workspace --all-targets && cargo fmt --check
 ```
+
+CI (`cargo test --workspace`, `cargo test -p cmmn-engine --features sqlite`,
+`cargo clippy --workspace --lib -- -D warnings`, fmt) matches
+`.github/workflows/ci.yml`; the toolchain is pinned in `rust-toolchain.toml`.
 
 Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatting.
 
@@ -49,6 +54,15 @@ State changes must go through guarded `transition()` methods (state fields are p
 `CaseEngine` is stateless w.r.t. instances: sentry on-part accumulation and one-shot consumption are derived by replaying `case.history()`. Consequence: `SentrySatisfied` events MUST be recorded in history or replay breaks. Don't add engine-side mutable state without a persistence story.
 
 The history is the event log: every `start`/`apply` appends exactly the events it returns, in order, exactly once — case-level `transition()` records only its direct-state branches because the dispatch paths already record (a second top-level record used to duplicate every event of case-level transitions; replay is idempotent so state machines never noticed, but notification consumers do). Keep it that way; the persistence layer (`crate::store`, M3) notifies subscribers with the history slice of an apply.
+
+The `history` field of `CaseInstance` is **private**. Engine-derived records (`SentrySatisfied`, `DiscretionaryItemPlanned`) must go through `CaseInstance::record_engine_event(event, at)` (validates the event's case id; assigns the next sequence), never by field push.
+
+Instance ids are a **run parameter**, not a global: `CaseInstance::start_with_allocator`, `create_plan_item_instance_with_allocator`, `CaseEngine::start_with_allocator` / `apply_with_allocator` and the `CaseService::*_with_allocator` variants take a `&mut dyn cmmn_core::ids::IdAllocator`; the plain entry points wrap a `UuidAllocator` (old UUIDv4 behavior). The allocator must never be stored on the case. A deterministic run uses a fresh `SequentialAllocator` per side; continuing a *loaded* case resumes the counter at the ids the snapshot holds (plan_items + case_file items). Property-pinned in `crates/cmmn-engine/tests/replay_invariant.rs` (byte-identical two-engine runs; reload-after-every-apply equivalence; service round-trip equivalence).
+
+## Encapsulation notes
+
+- `history` is read via `CaseInstance::history()`; `plan_items`/`case_file` remain public fields (engine reads them; mutation goes through core methods).
+- `ExpressionLanguage` is an open string-backed enum (`Feel` | `Unsupported(name)`), plain-string serde; `Expression::parse`/`evaluate` reject unsupported languages with `ExpressionError::UnsupportedLanguage` — never silently parse as FEEL. `cmmn_core::expression::ScopeError` is exported and nameable.
 
 ## Scope discipline (M2)
 

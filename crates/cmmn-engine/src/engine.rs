@@ -23,8 +23,8 @@ use cmmn_core::duration::parse_iso8601_duration;
 use cmmn_core::event::CaseEvent;
 use cmmn_core::expression::{Expression, feel_scope_from_json};
 use cmmn_core::ids::{
-    ApplicabilityRuleId, CaseId, DiscretionaryItemId, PlanItemDefinitionId, PlanItemInstanceId,
-    PlanningTableId, RoleId, SentryId,
+    ApplicabilityRuleId, CaseId, DiscretionaryItemId, IdAllocator, PlanItemDefinitionId,
+    PlanItemInstanceId, PlanningTableId, RoleId, SentryId, UuidAllocator,
 };
 use cmmn_core::runtime::{
     CaseFileItemState, CaseInstance, CaseState, CaseTransition, PlanItemEvent, PlanItemKindClass,
@@ -106,7 +106,7 @@ impl CaseEngine {
         let mut if_parts = IndexMap::new();
         for sentry in model.plan_model.sentries.values() {
             if let Some(if_part) = &sentry.if_part {
-                let parsed = Expression::parse(if_part.language, if_part.source.clone())?;
+                let parsed = Expression::parse(if_part.language.clone(), if_part.source.clone())?;
                 if_parts.insert(sentry.id.clone(), parsed);
             }
         }
@@ -122,7 +122,7 @@ impl CaseEngine {
                 if let Some(rule) = rule
                     && let Some(condition) = &rule.condition
                 {
-                    Expression::parse(condition.language, condition.source.clone())?;
+                    Expression::parse(condition.language.clone(), condition.source.clone())?;
                 }
             }
         }
@@ -136,7 +136,10 @@ impl CaseEngine {
                         // like sentry if-parts; invalid FEEL fails engine
                         // construction (evaluation re-parses against the
                         // runtime scope).
-                        Expression::parse(transformation.language, transformation.source.clone())?;
+                        Expression::parse(
+                            transformation.language.clone(),
+                            transformation.source.clone(),
+                        )?;
                     }
                 }
             }
@@ -144,7 +147,8 @@ impl CaseEngine {
         let mut applicability = IndexMap::new();
         for rule in model.plan_model.applicability_rules.values() {
             if let Some(condition) = &rule.condition {
-                let parsed = Expression::parse(condition.language, condition.source.clone())?;
+                let parsed =
+                    Expression::parse(condition.language.clone(), condition.source.clone())?;
                 applicability.insert(rule.id.clone(), parsed);
             }
         }
@@ -287,26 +291,59 @@ impl CaseEngine {
     }
 
     /// Starts a case: instantiates the plan model via the core, replays the
-    /// start events, and runs the quiescence loop.
+    /// start events, and runs the quiescence loop. Instance ids are minted
+    /// with the default [`UuidAllocator`].
     pub fn start(
         &self,
         case_id: CaseId,
         at: DateTime<Utc>,
     ) -> Result<(CaseInstance, Vec<CaseEvent>), EngineError> {
-        let mut case = CaseInstance::start(&self.model, case_id, at);
+        let mut allocator = UuidAllocator;
+        self.start_with_allocator(case_id, at, &mut allocator)
+    }
+
+    /// [`CaseEngine::start`] with an injected [`IdAllocator`] for every
+    /// instance id minted during the start (containment tree, case file
+    /// instances) and the quiescence loop that follows.
+    ///
+    /// Engine decisions never depend on the concrete ids (the replay
+    /// invariant), so two starts driven with fresh sequential allocators
+    /// produce identical cases and event logs — pinned by the replay
+    /// determinism tests.
+    pub fn start_with_allocator(
+        &self,
+        case_id: CaseId,
+        at: DateTime<Utc>,
+        allocator: &mut dyn IdAllocator,
+    ) -> Result<(CaseInstance, Vec<CaseEvent>), EngineError> {
+        let mut case = CaseInstance::start_with_allocator(&self.model, case_id, at, allocator);
         let mut events: Vec<CaseEvent> = case
             .history()
             .iter()
             .map(|record| record.event.clone())
             .collect();
         let mut terminal = Vec::new();
-        self.run_to_quiescence(&mut case, at, &mut events, &mut terminal)?;
+        self.run_to_quiescence(&mut case, at, &mut events, &mut terminal, allocator)?;
         Ok((case, events))
     }
 
     /// Applies `action` to `case` and returns every emitted
     /// [`CaseEvent`] (action events first, then consequential events in
-    /// emission order).
+    /// emission order). Instance ids are minted with the default
+    /// [`UuidAllocator`].
+    pub fn apply(
+        &self,
+        case: &mut CaseInstance,
+        action: CaseAction,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<CaseEvent>, EngineError> {
+        let mut allocator = UuidAllocator;
+        self.apply_with_allocator(case, action, at, &mut allocator)
+    }
+
+    /// [`CaseEngine::apply`] with an injected [`IdAllocator`] for every
+    /// instance id the apply mints (repetition successors, planned
+    /// occurrences). Use a fresh sequential allocator per deterministic run.
     ///
     /// Plan item work and the suspend/terminate/complete case transitions
     /// require an active case ([`EngineError::CaseNotActive`]); case file
@@ -314,11 +351,12 @@ impl CaseEngine {
     /// state the core transition table accepts. `CompleteCase` additionally
     /// rejects completion while required items are unsettled
     /// ([`TransitionError::CaseNotCompletable`], §8.6.3).
-    pub fn apply(
+    pub fn apply_with_allocator(
         &self,
         case: &mut CaseInstance,
         action: CaseAction,
         at: DateTime<Utc>,
+        allocator: &mut dyn IdAllocator,
     ) -> Result<Vec<CaseEvent>, EngineError> {
         if case.definition_id != self.model.id {
             return Err(EngineError::DefinitionMismatch {
@@ -410,7 +448,7 @@ impl CaseEngine {
             }
             CaseAction::TimerFired(id) => self.timer_fired(case, &id, at, &mut events)?,
             CaseAction::Plan { item, context } => {
-                self.plan(case, item, context, at, &mut events)?
+                self.plan(case, item, context, at, &mut events, allocator)?
             }
             CaseAction::CaseFileCreate(item, value) => {
                 let emitted = case.apply_case_file_transition(
@@ -476,7 +514,7 @@ impl CaseEngine {
                 events.extend(emitted);
             }
         }
-        self.run_to_quiescence(case, at, &mut events, &mut terminal)?;
+        self.run_to_quiescence(case, at, &mut events, &mut terminal, allocator)?;
         Ok(events)
     }
 
@@ -496,6 +534,7 @@ impl CaseEngine {
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
         terminal: &mut Vec<PlanItemInstanceId>,
+        allocator: &mut dyn IdAllocator,
     ) -> Result<(), EngineError> {
         let mut run = RunState::replay(&self.model.plan_model, case.history(), &self.on_part_index);
         // Task instances whose execution this apply already invoked (M2d):
@@ -508,7 +547,9 @@ impl CaseEngine {
             }
             let progressed = self.evaluate_sentries(case, &mut run, at, events)?
                 | self.activate_stage_children(case, &mut run, at, events)?
-                | self.create_repetition_successors(case, &mut run, at, events, terminal)?
+                | self.create_repetition_successors(
+                    case, &mut run, at, events, terminal, allocator,
+                )?
                 | self.auto_complete_stages(case, &mut run, at, events, terminal)?
                 | self.auto_complete_case(case, &mut run, at, events)?
                 | self.execute_composition_tasks(
@@ -647,11 +688,11 @@ impl CaseEngine {
                         plan_item: criterion.owner.clone(),
                     };
                     events.push(satisfied.clone());
-                    case.history.push(cmmn_core::event::CaseEventRecord {
-                        sequence: case.history.len() as u64,
-                        timestamp: at,
-                        event: satisfied,
-                    });
+                    // The history is the replay input, so the engine records
+                    // its derived events through the core's sanctioned
+                    // accessor (the history field is private) — the record
+                    // carries the next sequence and this case's id.
+                    case.record_engine_event(satisfied, at)?;
                     let event = match (
                         criterion.is_exit,
                         self.kind_classes.get(&criterion.owner).copied(),
@@ -763,6 +804,7 @@ impl CaseEngine {
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
         terminal: &mut Vec<PlanItemInstanceId>,
+        allocator: &mut dyn IdAllocator,
     ) -> Result<bool, EngineError> {
         let mut progressed = false;
         for instance_id in terminal.drain(..) {
@@ -794,8 +836,13 @@ impl CaseEngine {
             if !self.evaluate_rule(case, rule, false)? {
                 continue;
             }
-            let (_successor, created) =
-                case.create_plan_item_instance(&self.model, &definition_id, &parent, at)?;
+            let (_successor, created) = case.create_plan_item_instance_with_allocator(
+                &self.model,
+                &definition_id,
+                &parent,
+                at,
+                allocator,
+            )?;
             run.observe_all(&created, &self.on_part_index);
             events.extend(created);
             progressed = true;
@@ -1260,7 +1307,7 @@ impl CaseEngine {
     /// the plan model) — and each `resume` from `Suspended` opens a fresh
     /// availability window that restarts the full duration. A scheduler can
     /// poll [`Self::due_timers`] and fire with
-    /// [`CaseAction::TimerFired`](crate::CaseAction::TimerFired).
+    /// [`CaseAction::TimerFired`].
     pub fn timer_deadlines(&self, case: &CaseInstance) -> Vec<(PlanItemInstanceId, DateTime<Utc>)> {
         let mut deadlines: Vec<(PlanItemInstanceId, DateTime<Utc>)> = case
             .plan_items
@@ -1273,7 +1320,7 @@ impl CaseEngine {
 
     /// The armed timer deadlines whose instant has passed: the timers an
     /// external scheduler may fire right now via
-    /// [`CaseAction::TimerFired`](crate::CaseAction::TimerFired) (at a
+    /// [`CaseAction::TimerFired`] (at a
     /// timestamp at or after their deadline).
     pub fn due_timers(
         &self,
@@ -1476,6 +1523,7 @@ impl CaseEngine {
         context: PlanItemInstanceId,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
+        allocator: &mut dyn IdAllocator,
     ) -> Result<(), EngineError> {
         self.require_active(case)?;
         let Some(context_instance) = case.plan_item(&context) else {
@@ -1549,8 +1597,13 @@ impl CaseEngine {
                 context_id: context_definition.to_string(),
             }));
         };
-        let (instance, mut created) =
-            case.create_plan_item_instance(&self.model, definition_id, &parent, at)?;
+        let (instance, mut created) = case.create_plan_item_instance_with_allocator(
+            &self.model,
+            definition_id,
+            &parent,
+            at,
+            allocator,
+        )?;
         events.append(&mut created);
         let planned = CaseEvent::DiscretionaryItemPlanned {
             case_id: case.id.clone(),
@@ -1560,11 +1613,10 @@ impl CaseEngine {
             parent: parent.clone(),
         };
         events.push(planned.clone());
-        case.history.push(cmmn_core::event::CaseEventRecord {
-            sequence: case.history.len() as u64,
-            timestamp: at,
-            event: planned,
-        });
+        // Engine-derived events enter the log through the core's sanctioned
+        // accessor (the history field is private), keeping the sequence
+        // contiguous with the instance creation recorded just above.
+        case.record_engine_event(planned, at)?;
         // The planned occurrence follows the ordinary lifecycle: apply the
         // entry decision now (an occurrence with entry criteria waits armed).
         if definition.entry_criteria.is_empty() {

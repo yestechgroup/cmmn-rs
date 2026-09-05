@@ -28,8 +28,21 @@ impl CaseFile {
     /// instance record exists but is in the spec's Ø state until a `Create`
     /// transition is applied.
     pub fn instantiate(&mut self, definition_id: CaseFileItemId, at: DateTime<Utc>) {
+        let mut allocator = crate::ids::UuidAllocator;
+        self.instantiate_with(definition_id, at, &mut allocator);
+    }
+
+    /// [`CaseFile::instantiate`] with an injected [`crate::ids::IdAllocator`] for the
+    /// instance id (deterministic runs, see
+    /// [`crate::ids::IdAllocator`]).
+    pub fn instantiate_with(
+        &mut self,
+        definition_id: CaseFileItemId,
+        at: DateTime<Utc>,
+        allocator: &mut dyn crate::ids::IdAllocator,
+    ) {
         let instance = CaseFileItemInstance::new(
-            CaseFileItemInstanceId::new(crate::ids::new_uuid()),
+            CaseFileItemInstanceId::new(allocator.new_id()),
             definition_id.clone(),
             at,
         );

@@ -33,7 +33,30 @@ cmmn-json (JSON IR boundary)      →  cmmn-core (definitions, runtime, events) 
    States/transitions follow the OMG CMMN 1.1 spec (formal/2016-06-01),
    not invented simplifications. See `docs/spec-notes.md`.
 7. **Event-sourced runtime.** Engine drains a queue of consequential events until
-   quiescent. `CaseInstance.history: Vec<CaseEventRecord>`.
+   quiescent. `CaseInstance.history: Vec<CaseEventRecord>` (private; read via
+   `history()`, appended to only by guarded transitions and
+   `record_engine_event`).
+8. **Instance ids are a run parameter.** Runtime instance ids
+   (`PlanItemInstanceId`/`CaseFileItemInstanceId`) are minted through an
+   injected `cmmn_core::ids::IdAllocator` (default: `UuidAllocator` →
+   UUIDv4, preserving the original behavior) instead of being hard-coded
+   UUID calls in the core. The allocator is plumbing only — never stored on
+   the case (a serialized `CaseInstance` carries no allocation state) — and
+   engine decisions never depend on the concrete ids (the replay
+   invariant), so a deterministic allocator (`SequentialAllocator`: `id-0`,
+   `id-1`, ...) makes whole runs — instances *and* event logs —
+   byte-reproducible. Deterministic continuation after a reload resumes the
+   numbering at the ids the snapshot already holds. Entry points: core
+   `CaseInstance::start_with_allocator` /
+   `create_plan_item_instance_with_allocator` / `CaseFile::instantiate_with`,
+   engine `CaseEngine::start_with_allocator` /
+   `apply_with_allocator` (a per-apply parameter — no engine-side state),
+   service `CaseService::start_case_with_allocator` /
+   `apply_case_with_allocator`. The plain `start`/`apply` methods keep their
+   signatures and mint UUIDs as before. Pinned by the replay determinism
+   tests (`crates/cmmn-engine/tests/replay_invariant.rs`): two engines fed
+   fresh sequential allocators through identical action walks stay
+   byte-identical after every step.
 
 ## M1 scope (vertical slice)
 
@@ -372,6 +395,44 @@ stateless w.r.t. instances — continues a restored case from its history.
 - All public types derive `Debug, Clone, Serialize, Deserialize` where practical.
 - Timestamps: `chrono::DateTime<Utc>`.
 - Doc comments on public items; minimal inline comments.
+- `ExpressionLanguage` is an open string-backed enum (`Feel` | `Unsupported(name)`),
+  serialized as a plain string, so a definition written against an unsupported
+  language is *recognized* and rejected with `ExpressionError::UnsupportedLanguage`
+  at parse/evaluation time instead of being silently parsed as FEEL (the old
+  closed enum made the error unreachable). `cmmn_core::expression::ScopeError`
+  is exported (pub use) so the engine/apps can name it; the engine keeps
+  mapping it into `ExpressionError::DataConversion` at the boundary.
+
+## Determinism & replay property tests
+
+`crates/cmmn-engine/tests/replay_invariant.rs` pins the two load-bearing
+properties of the architecture with deterministic, seeded walks (LCG; no
+proptest dependency):
+
+- **Two engines, one action walk, byte-identical runs.** Two `CaseEngine`s
+  built from the same definition, driven by fresh
+  `cmmn_core::ids::SequentialAllocator`s through identical pseudo-random
+  action walks (mixed legal and deliberately illegal actions, a scripted
+  fixture prologue reaching discretionary planning, and a synthetic
+  definition with repetition/timers/if-parts), must stay fully equal after
+  every step: cases, histories, timestamps, serialized JSON bytes, derived
+  timer deadlines, and the events each apply returns. This is the
+  statelessness + id-determinism claim in executable form — any hidden
+  engine-side state would diverge the walks.
+- **Reload equivalence at every checkpoint.** A control case lives in
+  memory; a twin is re-serialized/re-deserialized after every apply and
+  continues from the reloaded copy (its allocator resumed at the ids the
+  snapshot holds). Both must agree step-by-step; a third test runs the same
+  walk through `CaseService` + a repository (load → apply → save → notify),
+  where a failed apply persists nothing and the local control restarts from
+  the durable state, exactly like a caller retrying from a fresh load.
+
+Honest scope: plan item *states* and case file *content* are stored on the
+`CaseInstance` (the unit of persistence); only sentry bookkeeping is
+replayed from history, so the meaningful replay statement is the
+snapshot/restore equivalence above — not a pure rebuild-state-from-history
+replayer (domain events merge paired standard events such as
+`start`/`manualStart`, which no public API inverts).
 
 ## Engine (M1 event-driven layer, cmmn-engine)
 
@@ -398,8 +459,11 @@ core transitions, then run a quiescence loop (safety cap 10,000 passes →
   `case.history()`, and events emitted during the current apply are folded in
   incrementally. Firing emits `CaseEvent::SentrySatisfied` (one per
   criterion) and — because the history is the replay input — the engine
-  appends that event to `case.history` (public field) alongside the core's
-  own records, keeping sequences monotonic.
+  records that event through `CaseInstance::record_engine_event`, the core's
+  sanctioned appender for engine-derived events (the `history` field is
+  private), which validates the event's case id and keeps sequences
+  contiguous. `DiscretionaryItemPlanned` audit events (planning, §8.7) go
+  through the same method.
 - **Arming is checked at evaluation time**: entry criteria fire only while
   the owner is `Available`, exit criteria while it is `Active` (§8.5; the
   root stage is `Active` exactly while the case is). On-part occurrences

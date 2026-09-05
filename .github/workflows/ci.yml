@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    name: stable (1.98.0) — fmt, clippy, test
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the exact toolchain; the step below installs
+      # it (with clippy/rustfmt) so cargo invocations below use it directly.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      # Library hygiene is enforced strictly: `unwrap_used`/`expect_used`
+      # are workspace warnings, so `-D warnings` on the library targets makes
+      # any library unwrap/expect a CI failure. Test code is exempt
+      # (idiomatic unwraps, module-level allows), so the all-targets pass
+      # below runs without `-D` to stay green while still surfacing other
+      # warnings.
+      - name: Clippy (libraries, warnings as errors)
+        run: cargo clippy --workspace --lib -- -D warnings
+
+      - name: Clippy (all targets, incl. tests)
+        run: cargo clippy --workspace --all-targets
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Test with the sqlite feature
+        run: cargo test -p cmmn-engine --features sqlite

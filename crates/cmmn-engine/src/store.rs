@@ -31,7 +31,7 @@ use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use cmmn_core::event::CaseEventRecord;
-use cmmn_core::ids::CaseId;
+use cmmn_core::ids::{CaseId, IdAllocator, UuidAllocator};
 use cmmn_core::runtime::CaseInstance;
 use thiserror::Error;
 
@@ -255,7 +255,9 @@ impl CaseService {
         self.repository.load(case_id)
     }
 
-    /// Starts a case and persists it.
+    /// Starts a case and persists it. Instance ids are minted with the
+    /// default [`UuidAllocator`]; for reproducible runs use
+    /// [`CaseService::start_case_with_allocator`].
     ///
     /// Fails with [`ServiceError::CaseExists`] when `case_id` is already
     /// stored; in that case nothing is written and no subscriber is
@@ -266,7 +268,19 @@ impl CaseService {
         case_id: CaseId,
         at: DateTime<Utc>,
     ) -> Result<CaseUpdate, ServiceError> {
-        let (case, _) = self.engine.start(case_id, at)?;
+        let mut allocator = UuidAllocator;
+        self.start_case_with_allocator(case_id, at, &mut allocator)
+    }
+
+    /// [`CaseService::start_case`] with an injected [`IdAllocator`] for
+    /// every instance id minted while starting the case.
+    pub fn start_case_with_allocator(
+        &self,
+        case_id: CaseId,
+        at: DateTime<Utc>,
+        allocator: &mut dyn IdAllocator,
+    ) -> Result<CaseUpdate, ServiceError> {
+        let (case, _) = self.engine.start_with_allocator(case_id, at, allocator)?;
         let records = case.history().to_vec();
         match self.repository.save(&case, None) {
             Ok(()) => {}
@@ -284,7 +298,10 @@ impl CaseService {
         })
     }
 
-    /// Applies `action` to the stored case and persists the result.
+    /// Applies `action` to the stored case and persists the result. Instance
+    /// ids are minted with the default [`UuidAllocator`]; for reproducible
+    /// runs (also across repository reloads) use
+    /// [`CaseService::apply_case_with_allocator`].
     ///
     /// Loads the case, applies the action, and saves with the sequence that
     /// was loaded — so two writers that both loaded the same state cannot
@@ -297,13 +314,27 @@ impl CaseService {
         action: CaseAction,
         at: DateTime<Utc>,
     ) -> Result<CaseUpdate, ServiceError> {
+        let mut allocator = UuidAllocator;
+        self.apply_case_with_allocator(case_id, action, at, &mut allocator)
+    }
+
+    /// [`CaseService::apply_case`] with an injected [`IdAllocator`] for
+    /// every instance id the apply mints.
+    pub fn apply_case_with_allocator(
+        &self,
+        case_id: &CaseId,
+        action: CaseAction,
+        at: DateTime<Utc>,
+        allocator: &mut dyn IdAllocator,
+    ) -> Result<CaseUpdate, ServiceError> {
         let Some(mut case) = self.repository.load(case_id)? else {
             return Err(ServiceError::CaseNotFound {
                 case_id: case_id.to_string(),
             });
         };
         let expected = case.history().len() as u64;
-        self.engine.apply(&mut case, action, at)?;
+        self.engine
+            .apply_with_allocator(&mut case, action, at, allocator)?;
         self.repository.save(&case, Some(expected))?;
         let records = case.history()[expected as usize..].to_vec();
         self.notify(&case.id, &records);

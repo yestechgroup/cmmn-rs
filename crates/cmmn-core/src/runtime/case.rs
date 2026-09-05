@@ -7,7 +7,8 @@ use indexmap::IndexMap;
 use crate::definition::{CaseDefinition, CaseFileItemTransition, PlanItemKind, PlanItemTransition};
 use crate::event::{CaseEvent, CaseEventRecord};
 use crate::ids::{
-    CaseDefinitionId, CaseFileItemId, CaseId, PlanItemDefinitionId, PlanItemInstanceId, new_uuid,
+    CaseDefinitionId, CaseFileItemId, CaseId, IdAllocator, PlanItemDefinitionId,
+    PlanItemInstanceId, UuidAllocator,
 };
 use crate::runtime::TransitionError;
 use crate::runtime::case_file::CaseFile;
@@ -23,6 +24,9 @@ use crate::runtime::state::{
 /// state is private; mutation goes through [`CaseInstance::transition`] and
 /// [`CaseInstance::dispatch_plan_item_event`]. Every successful transition
 /// appends [`CaseEventRecord`]s with monotonically increasing sequences.
+/// The event history is private: it is read through [`CaseInstance::history`]
+/// and appended to by the guarded transition methods or
+/// [`CaseInstance::record_engine_event`] — never mutated from outside.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CaseInstance {
     /// Unique identifier of this case instance.
@@ -35,7 +39,7 @@ pub struct CaseInstance {
     /// All plan item instances, flat, keyed by instance id.
     pub plan_items: IndexMap<PlanItemInstanceId, PlanItemInstance>,
     /// The event history, in application order.
-    pub history: Vec<CaseEventRecord>,
+    history: Vec<CaseEventRecord>,
     /// When the case was started.
     pub created_at: DateTime<Utc>,
     /// When the case most recently reached `Completed`.
@@ -65,10 +69,30 @@ impl CaseInstance {
     /// evaluation-agnostic. The same applies to deeper descendants, which
     /// stay dormant until the engine activates their enclosing stage, so
     /// sentry arming remains the engine's concern.
+    ///
+    /// Instance ids are minted with the default [`UuidAllocator`]; for
+    /// reproducible runs use [`CaseInstance::start_with_allocator`].
     pub fn start(definition: &CaseDefinition, case_id: CaseId, at: DateTime<Utc>) -> Self {
+        let mut allocator = UuidAllocator;
+        Self::start_with_allocator(definition, case_id, at, &mut allocator)
+    }
+
+    /// [`CaseInstance::start`] with an injected [`IdAllocator`] for every
+    /// minted instance id (root, plan item children, and case file item
+    /// instances).
+    ///
+    /// Ids never influence engine decisions (the replay invariant), so a
+    /// deterministic allocator makes the whole case — including the event
+    /// log that references the ids — reproducible bit for bit.
+    pub fn start_with_allocator(
+        definition: &CaseDefinition,
+        case_id: CaseId,
+        at: DateTime<Utc>,
+        allocator: &mut dyn IdAllocator,
+    ) -> Self {
         let mut case_file = CaseFile::new();
         for definition_id in definition.case_file_model.items.keys() {
-            case_file.instantiate(definition_id.clone(), at);
+            case_file.instantiate_with(definition_id.clone(), at, allocator);
         }
 
         let root_definition = &definition.plan_model.id;
@@ -86,7 +110,7 @@ impl CaseInstance {
                 // The root case plan is created directly in `Active` (§8.4.1,
                 // Table 8.6 `create`); re-visit it below to walk its children.
                 None => {
-                    let root_id = PlanItemInstanceId::new(new_uuid());
+                    let root_id = PlanItemInstanceId::new(allocator.new_id());
                     plan_items.insert(
                         root_id.clone(),
                         PlanItemInstance::new_active(
@@ -105,7 +129,7 @@ impl CaseInstance {
                             else {
                                 continue;
                             };
-                            let child_id = PlanItemInstanceId::new(new_uuid());
+                            let child_id = PlanItemInstanceId::new(allocator.new_id());
                             plan_items.insert(
                                 child_id.clone(),
                                 PlanItemInstance::new(
@@ -153,13 +177,35 @@ impl CaseInstance {
     /// `complete`/`terminate` rows). The successor's entry/MAR decision is
     /// then applied by the engine's activation phase like any other dormant
     /// child. Requires an active case; the definition and the parent
-    /// instance must exist.
+    /// instance must exist. Instance ids are minted with the default
+    /// [`UuidAllocator`]; for reproducible runs use
+    /// [`CaseInstance::create_plan_item_instance_with_allocator`].
     pub fn create_plan_item_instance(
         &mut self,
         definition: &CaseDefinition,
         definition_id: &PlanItemDefinitionId,
         parent: &PlanItemInstanceId,
         at: DateTime<Utc>,
+    ) -> Result<(PlanItemInstanceId, Vec<CaseEvent>), TransitionError> {
+        let mut allocator = UuidAllocator;
+        self.create_plan_item_instance_with_allocator(
+            definition,
+            definition_id,
+            parent,
+            at,
+            &mut allocator,
+        )
+    }
+
+    /// [`CaseInstance::create_plan_item_instance`] with an injected
+    /// [`IdAllocator`] for the successor's instance id.
+    pub fn create_plan_item_instance_with_allocator(
+        &mut self,
+        definition: &CaseDefinition,
+        definition_id: &PlanItemDefinitionId,
+        parent: &PlanItemInstanceId,
+        at: DateTime<Utc>,
+        allocator: &mut dyn IdAllocator,
     ) -> Result<(PlanItemInstanceId, Vec<CaseEvent>), TransitionError> {
         if self.state != CaseState::Active {
             return Err(TransitionError::CaseNotActive {
@@ -177,7 +223,7 @@ impl CaseInstance {
             });
         }
         let instance = PlanItemInstance::new(
-            PlanItemInstanceId::new(new_uuid()),
+            PlanItemInstanceId::new(allocator.new_id()),
             definition_id.clone(),
             Some(parent.clone()),
             kind_class(&item.kind),
@@ -233,6 +279,40 @@ impl CaseInstance {
     /// The recorded history.
     pub fn history(&self) -> &[CaseEventRecord] {
         &self.history
+    }
+
+    /// Records an engine-derived event — one that no guarded core
+    /// transition produces, e.g. [`CaseEvent::SentrySatisfied`] or
+    /// [`CaseEvent::DiscretionaryItemPlanned`] — into the history.
+    ///
+    /// The history is the engine's replay input, so these events MUST be
+    /// recorded exactly like core events: appended at the end with the next
+    /// sequence number (`history.len()`) and timestamped `at`, keeping the
+    /// log contiguous and in application order (DESIGN.md "Engine design
+    /// invariant"). This is the sanctioned way for the engine to append to
+    /// the log; the history field itself is private.
+    ///
+    /// Errors with [`TransitionError::EventCaseMismatch`] when the event
+    /// carries the id of a different case — a case history only ever holds
+    /// its own events.
+    pub fn record_engine_event(
+        &mut self,
+        event: CaseEvent,
+        at: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if event.case_id() != &self.id {
+            return Err(TransitionError::EventCaseMismatch {
+                event_case: event.case_id().to_string(),
+                case: self.id.to_string(),
+            });
+        }
+        let sequence = self.history.len() as u64;
+        self.history.push(CaseEventRecord {
+            sequence,
+            timestamp: at,
+            event,
+        });
+        Ok(())
     }
 
     /// Applies a guarded case-level transition (§8.4.1, Table 8.6).
@@ -1396,5 +1476,119 @@ mod tests {
         for (index, record) in case.history.iter().enumerate() {
             assert_eq!(record.sequence, index as u64);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Determinism: injected ID allocation (Task: IdAllocator)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn start_with_sequential_allocators_produces_byte_identical_cases() {
+        // Two starts fed with fresh sequential allocators mint identical
+        // instance ids (plan item instances *and* case file item instances),
+        // so the whole case — including the event log that references the
+        // ids — is byte-identical.
+        let mut first_allocator = crate::ids::SequentialAllocator::default();
+        let mut second_allocator = crate::ids::SequentialAllocator::default();
+        let first = CaseInstance::start_with_allocator(
+            &definition(),
+            CaseId::new("case_1"),
+            t(0),
+            &mut first_allocator,
+        );
+        let second = CaseInstance::start_with_allocator(
+            &definition(),
+            CaseId::new("case_1"),
+            t(0),
+            &mut second_allocator,
+        );
+        assert_eq!(first, second);
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+        assert_eq!(first_allocator.issued(), second_allocator.issued());
+        // The default (UUID) start remains available and non-deterministic.
+        let random = CaseInstance::start(&definition(), CaseId::new("case_1"), t(0));
+        assert_ne!(
+            serde_json::to_string(&random).unwrap(),
+            serde_json::to_string(&first).unwrap()
+        );
+    }
+
+    #[test]
+    fn successor_creation_with_a_sequential_allocator_is_deterministic() {
+        let drive = |allocator: &mut dyn crate::ids::IdAllocator| {
+            let mut case = CaseInstance::start_with_allocator(
+                &definition(),
+                CaseId::new("case_1"),
+                t(0),
+                allocator,
+            );
+            let ids = ids_of(&case);
+            let (successor, _) = case
+                .create_plan_item_instance_with_allocator(
+                    &definition(),
+                    &PlanItemDefinitionId::new("task_a"),
+                    &ids["root"],
+                    t(1),
+                    allocator,
+                )
+                .unwrap();
+            (case, successor)
+        };
+        let mut allocator_a = crate::ids::SequentialAllocator::default();
+        let mut allocator_b = crate::ids::SequentialAllocator::default();
+        let (case_a, successor_a) = drive(&mut allocator_a);
+        let (case_b, successor_b) = drive(&mut allocator_b);
+        assert_eq!(successor_a, successor_b);
+        assert_eq!(case_a, case_b);
+        assert_eq!(
+            serde_json::to_string(&case_a).unwrap(),
+            serde_json::to_string(&case_b).unwrap()
+        );
+        // Ids minted after the load-shaped start continue deterministically:
+        // a fresh allocator would collide with ids already issued, so callers
+        // keep one allocator across the whole run (documented on IdAllocator).
+        assert_eq!(allocator_a.issued(), allocator_b.issued());
+    }
+
+    #[test]
+    fn record_engine_event_appends_with_the_next_sequence_and_validates_the_case_id() {
+        let (mut case, ids) = started_case();
+        let pre = case.history.len() as u64;
+        let event = CaseEvent::SentrySatisfied {
+            case_id: case.id.clone(),
+            sentry: SentryId::new("sentry_b"),
+            plan_item: PlanItemDefinitionId::new("task_b"),
+        };
+        case.record_engine_event(event.clone(), t(1)).unwrap();
+        assert_eq!(case.history.len() as u64, pre + 1);
+        let record = case.history.last().unwrap();
+        assert_eq!(record.sequence, pre);
+        assert_eq!(record.timestamp, t(1));
+        assert_eq!(record.event, event);
+
+        // Engine events keep the interleaving with core events contiguous.
+        case.dispatch_plan_item_event(&ids["task_a"], PlanItemEvent::Start, t(2))
+            .unwrap();
+        for (index, record) in case.history.iter().enumerate() {
+            assert_eq!(record.sequence, index as u64);
+        }
+
+        // An event of another case is rejected and leaves the log untouched.
+        let foreign = CaseEvent::CaseStarted {
+            case_id: CaseId::new("other"),
+        };
+        let pre = case.history.len();
+        let error = case.record_engine_event(foreign, t(3)).unwrap_err();
+        assert_eq!(
+            error,
+            TransitionError::EventCaseMismatch {
+                event_case: "other".to_owned(),
+                case: "case_1".to_owned(),
+            }
+        );
+        assert_eq!(case.history.len(), pre);
     }
 }
