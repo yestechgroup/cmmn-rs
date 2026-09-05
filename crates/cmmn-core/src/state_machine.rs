@@ -3,7 +3,9 @@
 //! The hand-rolled transition tables used to live next to the runtime states;
 //! they are now expressed as flat [`Machine`]s — Stage/Task per CMMN 1.1
 //! Table 8.8, EventListener/Milestone per Table 8.11 (see `docs/spec-notes.md`)
-//! — and decided by `xstate_core::Interpreter::send`. [`PlanItemState`]
+//! — and decided by `xstate_core::Interpreter::send_with_registry` (the
+//! registries stay empty: the machines carry no guards or actions, so a
+//! missing guard defaults TRUE). [`PlanItemState`]
 //! remains the canonical typed projection the engine matches on; the
 //! [`StateValue`] inside a plan item instance is the machine's authoritative
 //! runtime representation and serializes byte-identically (an atomic whose
@@ -13,8 +15,8 @@
 //! entry/exit actions, guards, delays, or children. The interpreter's
 //! always/after/completion resolution is therefore inert (there are no
 //! `""`-event, `delay_ms`, `on_done`, or compound/final constructs to fire),
-//! so `send` returns `Some(target)` for a legal (event, source) pair and
-//! `None` for an illegal one.
+//! so `send_with_registry` returns `Some(target)` for a legal (event, source)
+//! pair and `None` for an illegal one.
 
 use std::sync::OnceLock;
 

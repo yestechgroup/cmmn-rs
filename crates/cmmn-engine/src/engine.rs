@@ -2143,6 +2143,75 @@ mod tests {
     }
 
     #[test]
+    fn runtime_if_part_evaluation_error_aborts_the_apply_and_does_not_consume() {
+        // A sentry if-part that cannot be evaluated against the current case
+        // file (data has no `score` yet) is an engine fault, NOT a FALSE
+        // gate: the apply fails with `EngineError::Expression` and the
+        // criterion stays unconsumed (spec-notes §8.2.1 — only a *boolean*
+        // FALSE persists accumulation for re-evaluation; an evaluation error
+        // must not be collapsed into it). This is why if-part evaluation
+        // stays on the engine's Result-returning path instead of a
+        // restingstate GuardRegistry, whose guards are total `-> bool`
+        // predicates with no error channel.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_t"], false),
+                task("task_t", &[criterion("crit_t", "sentry_data")]),
+            ],
+            vec![sentry(
+                "sentry_data",
+                vec![on_cfi("data", CaseFileItemTransition::Update)],
+                Some(Expression::parse(ExpressionLanguage::Feel, "data.score > 5").unwrap()),
+            )],
+            vec![cfi_item("data")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(
+                    CaseFileItemId::new("data"),
+                    Some(json!({ "note": "x" })),
+                ),
+                t(1),
+            )
+            .unwrap();
+        let error = engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(
+                    CaseFileItemId::new("data"),
+                    Some(json!({ "note": "y" })),
+                ),
+                t(2),
+            )
+            .unwrap_err();
+        assert!(matches!(error, EngineError::Expression(_)), "{error:?}");
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+        assert_eq!(satisfied_count(case.history(), "sentry_data", "task_t"), 0);
+
+        // Accumulation survived the failed evaluation: once `score` exists
+        // and satisfies the condition, the same criterion fires — the error
+        // neither consumed the criterion nor wedged it shut.
+        let events = engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileUpdate(
+                    CaseFileItemId::new("data"),
+                    Some(json!({ "note": "z", "score": 10 })),
+                ),
+                t(3),
+            )
+            .unwrap();
+        assert!(sentry_satisfied(&events, "sentry_data", "task_t"));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+    }
+
+    #[test]
     fn construction_rejects_invalid_feel_if_part() {
         let expression: Expression =
             serde_json::from_value(json!({ "language": "Feel", "source": "amount >" })).unwrap();

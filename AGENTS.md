@@ -5,7 +5,7 @@ Rust workspace (edition 2024), CMMN 1.1 case engine. Three crates: `cmmn-core` (
 ## Commands
 
 ```sh
-cargo test --workspace                          # full suite (~233 tests, fast, no services)
+cargo test --workspace                          # full suite (~242 tests, fast, no services)
 cargo test -p cmmn-engine                       # one crate (unit + E2E)
 cargo test -p cmmn-engine --test replay_invariant   # determinism + reload-equivalence property walks (seeded, no proptest)
 cargo test -p cmmn-engine --test trust_onboarding_e2e   # the E2E scenario only
@@ -41,6 +41,12 @@ Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatti
 - `isBlocking` default is TRUE (Table 5.39, XSD); a non-blocking task MUST NOT carry output mappings (validation enforces). Mapping `transformation`s are FEEL expressions evaluated against a scope exposing the value under its `parameter` name and under `value`; they parse eagerly at engine construction (bad FEEL fails like sentry if-parts) and rehydrate via `rehydrate_case_definition`.
 
 State changes must go through guarded `transition()` methods (state fields are private); never mutate states directly. Propagation/cascade semantics follow spec Table 8.9 and are implemented in `CaseInstance::dispatch_plan_item_event`.
+
+## Restingstate kernel (waves 1–2): machines decide lifecycles, sentries stay engine-side
+
+- Plan item lifecycles are flat, **condition-free** restingstate machines in `cmmn_core::src/state_machine.rs` (Stage/Task Table 8.8; EventListener/Milestone Table 8.11). `PlanItemInstance::transition` decides each event via a fresh `xstate_core::Interpreter::send_with_registry` with **empty** `GuardRegistry`/`ActionRegistry` (missing guard → TRUE, missing action → no-op). Do NOT add guards/actions to these machines — the lifecycle has no conditions, and CMMN conditions are engine concerns.
+- restingstate guards are **total `-> bool` predicates with no error channel**. CMMN sentry if-part / rule evaluation errors must abort the apply as `EngineError::Expression` and must NOT be collapsed into a FALSE gate (a FALSE if-part persists accumulation and re-evaluates later, §8.2.1; an error is not a FALSE). So never route if-part evaluation through `GuardRegistry::evaluate` — keep the engine's `Result`-returning `crate::scope::evaluate_expression` (DESIGN.md "Restingstate integration"; pinned by the engine test `runtime_if_part_evaluation_error_aborts_the_apply_and_does_not_consume`). A restingstate-backed sentry machine needs a *fallible* guard model first.
+- Criterion observables stay derived from the dispatched domain event (`event.observable()`), not from action registries: the domain event already carries the start-vs-manualStart-style pairings replay depends on.
 
 ## Serialization gotchas
 

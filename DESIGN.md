@@ -31,7 +31,11 @@ cmmn-json (JSON IR boundary)      →  cmmn-core (definitions, runtime, events) 
 6. **State machines with guarded transitions.** State fields are private;
    `transition(&mut self, event) -> Result<Vec<CaseEvent>, TransitionError>`.
    States/transitions follow the OMG CMMN 1.1 spec (formal/2016-06-01),
-   not invented simplifications. See `docs/spec-notes.md`.
+   not invented simplifications. See `docs/spec-notes.md`. The plan item
+   lifecycles are expressed as flat restingstate statecharts and decided by
+   the restingstate interpreter (`crates/cmmn-core/src/state_machine.rs`);
+   see "Restingstate integration" below for what that covers and what stays
+   engine-side.
 7. **Event-sourced runtime.** Engine drains a queue of consequential events until
    quiescent. `CaseInstance.history: Vec<CaseEventRecord>` (private; read via
    `history()`, appended to only by guarded transitions and
@@ -433,6 +437,51 @@ replayed from history, so the meaningful replay statement is the
 snapshot/restore equivalence above — not a pure rebuild-state-from-history
 replayer (domain events merge paired standard events such as
 `start`/`manualStart`, which no public API inverts).
+
+## Restingstate integration: lifecycle machines decide transitions; sentries stay engine-side
+
+Wave 1 moved plan item lifecycle decisions onto the restingstate kernel. The
+Stage/Task machine (CMMN 1.1 Table 8.8) and the EventListener/Milestone machine
+(Table 8.11) are flat atomic statecharts (`crates/cmmn-core/src/state_machine.rs`,
+built once in `OnceLock`s); `PlanItemInstance::transition` delegates each
+legality-and-target decision to a fresh `xstate_core::Interpreter` via
+`send_with_registry`, passing empty `GuardRegistry`/`ActionRegistry` values.
+
+- The lifecycle machines are **condition-free by construction** (Wave 1: no
+  guards, actions, delays, or children — the spec's lifecycle rows are pure
+  `(event, source) → target` tables). The registries are therefore empty, and
+  restingstate's defaults — a missing guard evaluates TRUE, a missing action is
+  a no-op — reproduce exactly the "always legal, no side effects" behavior of the
+  pre-restingstate hand-rolled tables. `PlanItemState` stays the typed projection
+  the engine matches on; `parentResume` (dynamic target, Table 8.9 note 2),
+  `create`, and `close` remain in code, as do all case-level transitions.
+- **Sentry if-parts are deliberately NOT evaluated through restingstate guards.**
+  `GuardRegistry::evaluate` is a *total* predicate (`Fn(&Value, &Value) -> bool`;
+  a missing guard defaults TRUE; combinators are and/or/not) with no error
+  channel. A CMMN if-part is a *fallible* condition: a FEEL evaluation error must
+  abort the apply with `EngineError::Expression` and must never be collapsed into
+  a FALSE gate (spec-notes §8.2.1 documents only a boolean FALSE as "persist
+  accumulation and re-evaluate later"). Routing if-parts through the bool-only
+  registry would either swallow the error as FALSE (a semantic regression) or
+  smuggle it through engine-side shared interior-mutable state that the engine
+  polls after each call — worse than the existing `Result` path and a smell the
+  statelessness/replay invariant forbids for no capability gain. The engine
+  therefore keeps evaluating if-parts on its Result-returning path
+  (`crate::scope::evaluate_expression`) inside `evaluate_sentries`, and no guard
+  is registered on the lifecycle machines (regression-pinned in
+  `crates/cmmn-engine/src/engine.rs`: a runtime if-part error aborts the apply
+  with `EngineError::Expression` and leaves the criterion unconsumed).
+  Guard evaluation through a restingstate registry becomes sound only behind a
+  *fallible* guard model or a machine that actually carries named guard
+  references (a restingstate-backed sentry / entry-decision machine) — deferred
+  (Option B of the wave notes).
+- **Entry/exit-criterion observables stay event-derived.** When a criterion
+  fires, `evaluate_sentries` dispatches the resulting plan item event through
+  `CaseInstance::dispatch_plan_item_event`, and `PlanItemInstance::transition`
+  returns `event.observable()` — the domain event already resolves the
+  start-vs-manualStart-style pairings that replay and the history depend on, so
+  observables are not (and should not be) produced by action registries on the
+  lifecycle machines.
 
 ## Engine (M1 event-driven layer, cmmn-engine)
 

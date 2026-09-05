@@ -1,7 +1,7 @@
 //! A runtime instance of a plan item, with its guarded state machine.
 
 use chrono::{DateTime, Utc};
-use xstate_core::{Interpreter, MockClock, StateValue};
+use xstate_core::{ActionRegistry, GuardRegistry, Interpreter, MockClock, StateValue};
 
 use crate::definition::PlanItemTransition;
 use crate::ids::{PlanItemDefinitionId, PlanItemInstanceId};
@@ -151,22 +151,31 @@ impl PlanItemInstance {
         // Decision by the restingstate interpreter over the class machine: a
         // fresh interpreter per call (it is stateless w.r.t. the transition —
         // its RefCell caches are inert for these flat, guard/action/delay-free
-        // machines — and it is not `Sync`, so it cannot be cached). `send`
-        // returns `Some(target)` when the (event, source) pair is legal and
-        // `None` otherwise.
+        // machines — and it is not `Sync`, so it cannot be cached). The
+        // machines are condition-free (Table 8.8/8.11 carry no guards or
+        // actions), so the registries handed to `send_with_registry` stay
+        // empty: a missing guard defaults to TRUE and a missing action is a
+        // no-op, which reproduces exactly the "always legal, no side effects"
+        // behavior the old always-true/no-op closures gave. Routing through
+        // restingstate's registry seam (not ad-hoc closures) keeps the
+        // boundary such that a future machine with named guards/actions — e.g.
+        // a restingstate-backed sentry or entry-decision machine — resolves
+        // them through this same path. `send_with_registry` returns
+        // `Some(target)` when the (event, source) pair is legal and `None`
+        // otherwise.
         let machine = machine_for(self.kind_class);
         let interpreter = Interpreter::new(machine.clone());
         let mut context = serde_json::json!({});
         let payload = event_payload(event);
-        let guards = |_: &str, _: &serde_json::Value, _: &serde_json::Value| true;
-        let mut actions = |_: &str, _: &[serde_json::Value], _: &serde_json::Value| {};
+        let guards = GuardRegistry::new();
+        let actions = ActionRegistry::new();
         let clock = MockClock::new(0);
-        let Some(next) = interpreter.send(
+        let Some(next) = interpreter.send_with_registry(
             &self.state,
             &payload,
             &mut context,
             &guards,
-            &mut actions,
+            &actions,
             &clock,
         ) else {
             return Err(self.invalid(event));
