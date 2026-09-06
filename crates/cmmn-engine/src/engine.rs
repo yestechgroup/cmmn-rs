@@ -31,12 +31,14 @@ use cmmn_core::runtime::{
     PlanItemState, TransitionError,
 };
 use indexmap::IndexMap;
+use xstate_core::guards::GuardRegistry;
 
 use crate::action::CaseAction;
 use crate::error::{EngineError, PlanningError, TaskMappingError, TimerError};
 use crate::executor::{ParameterValue, TaskExecutor, TaskRequest};
 use crate::run_state::{OnPartIndex, OnPartKey, RunState};
-use crate::scope::evaluate_expression;
+use crate::scope::{case_file_scope_json, evaluate_expression};
+use crate::sentry::{build_if_part_registry, if_part_guard_name, map_guard_error};
 
 /// Safety cap for the quiescence loop.
 const QUIESCENCE_LIMIT: usize = 10_000;
@@ -537,6 +539,15 @@ impl CaseEngine {
         allocator: &mut dyn IdAllocator,
     ) -> Result<(), EngineError> {
         let mut run = RunState::replay(&self.model.plan_model, case.history(), &self.on_part_index);
+        // The restingstate guard registry for this apply's sentry if-part
+        // firing decisions: one fallible guard per if-part-bearing sentry,
+        // built fresh here (per apply, next to `RunState::replay`) because
+        // `GuardRegistry` is neither `Clone` nor `Debug` and so cannot live
+        // on the `Debug + Clone` engine. Its closures capture only the
+        // immutable parsed `Expression`s — the case file reaches them via the
+        // per-call context argument — so a fresh registry can never outlive
+        // the case state it guards against.
+        let if_part_registry = build_if_part_registry(&self.if_parts);
         // Task instances whose execution this apply already invoked (M2d):
         // an invocation that did not complete leaves the instance `Active`,
         // and replay-safe execution must not invoke it a second time.
@@ -545,21 +556,22 @@ impl CaseEngine {
             if case.state() != CaseState::Active {
                 return Ok(());
             }
-            let progressed = self.evaluate_sentries(case, &mut run, at, events)?
-                | self.activate_stage_children(case, &mut run, at, events)?
-                | self.create_repetition_successors(
-                    case, &mut run, at, events, terminal, allocator,
-                )?
-                | self.auto_complete_stages(case, &mut run, at, events, terminal)?
-                | self.auto_complete_case(case, &mut run, at, events)?
-                | self.execute_composition_tasks(
-                    case,
-                    &mut run,
-                    at,
-                    events,
-                    &mut executed,
-                    terminal,
-                )?;
+            let progressed =
+                self.evaluate_sentries(case, &mut run, &if_part_registry, at, events)?
+                    | self.activate_stage_children(case, &mut run, at, events)?
+                    | self.create_repetition_successors(
+                        case, &mut run, at, events, terminal, allocator,
+                    )?
+                    | self.auto_complete_stages(case, &mut run, at, events, terminal)?
+                    | self.auto_complete_case(case, &mut run, at, events)?
+                    | self.execute_composition_tasks(
+                        case,
+                        &mut run,
+                        at,
+                        events,
+                        &mut executed,
+                        terminal,
+                    )?;
             if !progressed {
                 return Ok(());
             }
@@ -642,13 +654,17 @@ impl CaseEngine {
     /// rule is evaluated here, at the moment the sentry becomes TRUE);
     /// entry criteria on Milestone/EventListener dispatch `occur` (those
     /// kinds have no manual activation, Table 5.55); exit criteria dispatch
-    /// `exit`. If-parts evaluate against the current case file; a FALSE
-    /// result leaves the accumulation intact for re-evaluation on later
-    /// passes (spec-notes §8.2.1 default).
+    /// `exit`. The if-part firing decision goes through the per-apply
+    /// restingstate [`GuardRegistry`] (`if_part_registry`, one *fallible*
+    /// guard per if-part-bearing sentry named `sentry:<id>`); a FALSE result
+    /// leaves the accumulation intact for re-evaluation on later passes
+    /// (spec-notes §8.2.1 default), while a FEEL evaluation error aborts the
+    /// apply as [`EngineError::Expression`] — never a FALSE gate.
     fn evaluate_sentries(
         &self,
         case: &mut CaseInstance,
         run: &mut RunState,
+        if_part_registry: &GuardRegistry,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
     ) -> Result<bool, EngineError> {
@@ -674,9 +690,27 @@ impl CaseEngine {
                     else {
                         continue;
                     };
-                    let fires = match self.if_parts.get(sentry_id) {
-                        Some(expression) => evaluate_expression(&self.model, case, expression)?,
-                        None => true,
+                    let fires = if self.if_parts.contains_key(sentry_id) {
+                        // The if-part firing decision: evaluate the sentry's
+                        // fallible guard against the case file as it is right
+                        // now. The context JSON is built at evaluation time
+                        // (as the previous direct scope build was), so
+                        // mid-scan case file updates stay visible; a guard
+                        // error aborts the apply as `EngineError::Expression`
+                        // and leaves the criterion unconsumed.
+                        if_part_registry
+                            .evaluate_fallible(
+                                &if_part_guard_name(sentry_id),
+                                &case_file_scope_json(&self.model, case),
+                                &serde_json::Value::Null,
+                            )
+                            .map_err(|guard_error| map_guard_error(&guard_error))?
+                    } else {
+                        // Condition-less sentries fire unconditionally (the
+                        // restingstate missing-guard default is TRUE, so a
+                        // short-circuit here avoids a registry lookup and a
+                        // fresh scope build for them).
+                        true
                     };
                     if !fires {
                         continue;
@@ -2149,10 +2183,10 @@ mod tests {
         // gate: the apply fails with `EngineError::Expression` and the
         // criterion stays unconsumed (spec-notes §8.2.1 — only a *boolean*
         // FALSE persists accumulation for re-evaluation; an evaluation error
-        // must not be collapsed into it). This is why if-part evaluation
-        // stays on the engine's Result-returning path instead of a
-        // restingstate GuardRegistry, whose guards are total `-> bool`
-        // predicates with no error channel.
+        // must not be collapsed into it). The if-part firing decision rides
+        // restingstate's *fallible* guard channel (`sentry.rs`), whose guard
+        // errors are downcast back to the original `ExpressionError` and
+        // wrapped as `EngineError::Expression` — preserving this semantic.
         let engine = CaseEngine::new(definition(
             false,
             vec![

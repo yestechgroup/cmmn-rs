@@ -499,26 +499,34 @@ legality-and-target decision to a fresh `xstate_core::Interpreter` via
   `state`-field deserializer. A future machine that genuinely needs
   restingstate-side history/entry times (delays, compound/history states)
   roundtrips through this same envelope with no new plumbing.
-- **Sentry if-parts are deliberately NOT evaluated through restingstate guards.**
+- **Sentry if-part firing rides restingstate's *fallible* guard channel.**
   `GuardRegistry::evaluate` is a *total* predicate (`Fn(&Value, &Value) -> bool`;
-  a missing guard defaults TRUE; combinators are and/or/not) with no error
-  channel. A CMMN if-part is a *fallible* condition: a FEEL evaluation error must
-  abort the apply with `EngineError::Expression` and must never be collapsed into
-  a FALSE gate (spec-notes §8.2.1 documents only a boolean FALSE as "persist
-  accumulation and re-evaluate later"). Routing if-parts through the bool-only
-  registry would either swallow the error as FALSE (a semantic regression) or
-  smuggle it through engine-side shared interior-mutable state that the engine
-  polls after each call — worse than the existing `Result` path and a smell the
-  statelessness/replay invariant forbids for no capability gain. The engine
-  therefore keeps evaluating if-parts on its Result-returning path
-  (`crate::scope::evaluate_expression`) inside `evaluate_sentries`, and no guard
-  is registered on the lifecycle machines (regression-pinned in
-  `crates/cmmn-engine/src/engine.rs`: a runtime if-part error aborts the apply
-  with `EngineError::Expression` and leaves the criterion unconsumed).
-  Guard evaluation through a restingstate registry becomes sound only behind a
-  *fallible* guard model or a machine that actually carries named guard
-  references (a restingstate-backed sentry / entry-decision machine) — deferred
-  (Option B of the wave notes).
+  a missing guard defaults TRUE) with no error channel, and routing a CMMN if-part
+  through it would collapse a FEEL evaluation error into a FALSE gate (spec-notes
+  §8.2.1 documents only a boolean FALSE as "persist accumulation and re-evaluate
+  later" — an error is not a FALSE). Restingstate b902a0a therefore added
+  **fallible** guards: `GuardRegistry::evaluate_fallible` runs
+  `(context, event) -> Result<bool, GuardError>` predicates, a missing name is
+  `Ok(true)`, and a `GuardError { guard_name, source }` carries the boxed error.
+  The if-part **firing decision** — the narrow seam, not a per-criterion machine,
+  since `RunState` already owns accumulation and one-shot consumption — now goes
+  through that fallible channel: per apply (next to `RunState::replay`, because a
+  `GuardRegistry` is neither `Clone` nor `Debug` and so cannot live on the
+  `Debug + Clone` `CaseEngine`) `crate::sentry::build_if_part_registry(&self.if_parts)`
+  builds a registry with one fallible guard per if-part-bearing sentry, named
+  `sentry:<id>`; each guard closure captures the immutable parsed `Expression`
+  (the case file reaches it via the per-call `context` argument) and evaluates it
+  against a FEEL scope converted from the case-file context JSON
+  (`crate::scope::case_file_scope_json`). A guard `Err` is mapped by
+  `crate::sentry::map_guard_error`: the `GuardError` source is downcast back to
+  the original `ExpressionError` and wrapped as `EngineError::Expression`,
+  aborting the apply unconsumed (regression-pinned in
+  `crates/cmmn-engine/src/engine.rs`:
+  `runtime_if_part_evaluation_error_aborts_the_apply_and_does_not_consume`).
+  Condition-less sentries short-circuit to TRUE (the old `None => true`); no guard
+  is registered on the lifecycle machines (their registries stay empty, and rule
+  conditions like MAR/required/repetition — and applicability gates — still
+  evaluate on the direct `Result` path).
 - **Entry/exit-criterion observables stay event-derived.** When a criterion
   fires, `evaluate_sentries` dispatches the resulting plan item event through
   `CaseInstance::dispatch_plan_item_event`, and `PlanItemInstance::transition`

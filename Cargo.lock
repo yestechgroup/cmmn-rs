@@ -183,7 +183,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "xstate-core",
- "xstate-ir",
 ]
 
 [[package]]

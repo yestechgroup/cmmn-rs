@@ -14,6 +14,11 @@ indexmap = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 rusqlite = { workspace = true, optional = true }
+# restingstate guard channel for the sentry if-part firing decision (a
+# fallible GuardRegistry evaluated per apply — see src/sentry.rs). Default
+# features stay disabled as in cmmn-core: the `async` feature pulls tokio and
+# the interpreter path used here is synchronous.
+xstate-core = { workspace = true }
 
 [features]
 default = []
@@ -25,10 +30,6 @@ sqlite = ["dep:rusqlite"]
 [dev-dependencies]
 cmmn-json = { workspace = true }
 serde_json = { workspace = true }
-# Spike-only (tests/scratch): restingstate fallible-guard prototypes for the
-# deferred sentry firing decision. Nothing in the library depends on these.
-xstate-core = { workspace = true }
-xstate-ir = { workspace = true }
 
 [lints]
 workspace = true

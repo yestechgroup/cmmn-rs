@@ -14,6 +14,7 @@ pub mod error;
 pub mod executor;
 mod run_state;
 mod scope;
+mod sentry;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod store;

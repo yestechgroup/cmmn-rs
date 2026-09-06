@@ -1,5 +1,6 @@
-//! Case-file → FEEL scope projection for sentry if-parts and plan item
-//! rule conditions.
+//! Case-file → FEEL scope projection for plan item rule conditions,
+//! applicability gates, and the context JSON handed to the sentry if-part
+//! guards (see `crate::sentry`).
 //!
 //! Every case file item is exposed under both its definition id and its
 //! human-readable name (e.g. `trustees` and `Trustees`), children are merged
@@ -15,13 +16,15 @@ use serde_json::Value;
 
 use crate::error::EngineError;
 
-/// Evaluates a boolean expression (a sentry if-part or a plan item rule
-/// condition) against the case file of `case`.
-pub(crate) fn evaluate_expression(
-    model: &CaseDefinition,
-    case: &CaseInstance,
-    expression: &Expression,
-) -> Result<bool, EngineError> {
+/// The case file of `case` as one JSON object (the restingstate `context`
+/// for the sentry if-part guards, and the input to [`evaluate_expression`]).
+///
+/// Every case file item is a key under both its definition id and its name;
+/// children are merged into parent objects by [`item_node`]. This is the
+/// JSON handed to a restingstate fallible guard on every firing decision, so
+/// it must be built at evaluation time — never hoisted — to keep mid-scan
+/// case file updates visible.
+pub(crate) fn case_file_scope_json(model: &CaseDefinition, case: &CaseInstance) -> Value {
     let mut root = serde_json::Map::new();
     for id in model.case_file_model.items.keys() {
         let node = item_node(model, case, id);
@@ -30,7 +33,19 @@ pub(crate) fn evaluate_expression(
             root.insert(definition.name.clone(), node);
         }
     }
-    let scope = feel_scope_from_json(&Value::Object(root)).map_err(|err| {
+    Value::Object(root)
+}
+
+/// Evaluates a boolean expression (a plan item rule condition or an
+/// applicability-gate condition) against the case file of `case`. The sentry
+/// if-part firing decision uses the same JSON via the restingstate fallible
+/// guards instead (see `crate::sentry`).
+pub(crate) fn evaluate_expression(
+    model: &CaseDefinition,
+    case: &CaseInstance,
+    expression: &Expression,
+) -> Result<bool, EngineError> {
+    let scope = feel_scope_from_json(&case_file_scope_json(model, case)).map_err(|err| {
         EngineError::Expression(ExpressionError::DataConversion {
             message: err.to_string(),
         })
