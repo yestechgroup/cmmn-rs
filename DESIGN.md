@@ -463,7 +463,7 @@ snapshot/restore equivalence above — not a pure rebuild-state-from-history
 replayer (domain events merge paired standard events such as
 `start`/`manualStart`, which no public API inverts).
 
-## Restingstate integration: lifecycle machines decide transitions; sentries stay engine-side
+## Restingstate integration: lifecycle machines decide transitions; sentry if-part firing rides the fallible-guard channel
 
 Wave 1 moved plan item lifecycle decisions onto the restingstate kernel. The
 Stage/Task machine (CMMN 1.1 Table 8.8) and the EventListener/Milestone machine
