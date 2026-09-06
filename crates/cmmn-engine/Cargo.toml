@@ -25,6 +25,10 @@ sqlite = ["dep:rusqlite"]
 [dev-dependencies]
 cmmn-json = { workspace = true }
 serde_json = { workspace = true }
+# Spike-only (tests/scratch): restingstate fallible-guard prototypes for the
+# deferred sentry firing decision. Nothing in the library depends on these.
+xstate-core = { workspace = true }
+xstate-ir = { workspace = true }
 
 [lints]
 workspace = true
