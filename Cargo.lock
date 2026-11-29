@@ -2071,6 +2071,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xstate-core"
 version = "0.2.1"
+source = "git+https://github.com/yestechgroup/restingstate.git?rev=da0c804d3c30a0bcc938562e39a4b7d7505c663b#da0c804d3c30a0bcc938562e39a4b7d7505c663b"
 dependencies = [
  "js-sys",
  "serde",
@@ -2082,6 +2083,7 @@ dependencies = [
 [[package]]
 name = "xstate-ir"
 version = "0.2.1"
+source = "git+https://github.com/yestechgroup/restingstate.git?rev=da0c804d3c30a0bcc938562e39a4b7d7505c663b#da0c804d3c30a0bcc938562e39a4b7d7505c663b"
 dependencies = [
  "serde",
  "serde_json",
