@@ -79,6 +79,9 @@ pub struct CaseEngine {
     /// inside `apply`, and their *outcomes* are recorded as history events,
     /// keeping the engine stateless w.r.t. instances (DESIGN.md).
     task_executors: HashMap<TaskCompositionKind, Arc<dyn TaskExecutor>>,
+    /// Whether a FALSE sentry if-part evaluation is recorded as
+    /// [`CaseEvent::SentryNotSatisfied`] (opt-in audit; default off).
+    record_unsatisfied_sentries: bool,
 }
 
 /// One discretionary item offered for planning right now.
@@ -236,6 +239,7 @@ impl CaseEngine {
             table_by_context,
             timer_durations,
             task_executors: HashMap::new(),
+            record_unsatisfied_sentries: false,
         })
     }
 
@@ -253,6 +257,22 @@ impl CaseEngine {
         executor: Arc<dyn TaskExecutor>,
     ) -> Self {
         self.task_executors.insert(kind, executor);
+        self
+    }
+
+    /// Enables (or disables) recording of unsatisfied sentry evaluations
+    /// (builder style; default off).
+    ///
+    /// When enabled, every armed, fully accumulated, unconsumed criterion
+    /// whose sentry if-part evaluates FALSE is recorded as
+    /// [`CaseEvent::SentryNotSatisfied`] — in the returned events and in the
+    /// case history — **at most once per criterion per apply** (a FALSE
+    /// criterion is re-evaluated on every quiescence pass). The record is an
+    /// audit trail only: it changes no sentry state, so replay is unaffected.
+    /// Condition-less sentries never evaluate FALSE and so are never
+    /// recorded.
+    pub fn with_unsatisfied_sentry_recording(mut self, enabled: bool) -> Self {
+        self.record_unsatisfied_sentries = enabled;
         self
     }
 
@@ -552,26 +572,34 @@ impl CaseEngine {
         // an invocation that did not complete leaves the instance `Active`,
         // and replay-safe execution must not invoke it a second time.
         let mut executed = HashSet::new();
+        // Criteria whose FALSE if-part this apply already recorded as
+        // `SentryNotSatisfied` (opt-in): one record per criterion per apply.
+        let mut reported_unsatisfied = HashSet::new();
         for _iteration in 0..=QUIESCENCE_LIMIT {
             if case.state() != CaseState::Active {
                 return Ok(());
             }
-            let progressed =
-                self.evaluate_sentries(case, &mut run, &if_part_registry, at, events)?
-                    | self.activate_stage_children(case, &mut run, at, events)?
-                    | self.create_repetition_successors(
-                        case, &mut run, at, events, terminal, allocator,
-                    )?
-                    | self.auto_complete_stages(case, &mut run, at, events, terminal)?
-                    | self.auto_complete_case(case, &mut run, at, events)?
-                    | self.execute_composition_tasks(
-                        case,
-                        &mut run,
-                        at,
-                        events,
-                        &mut executed,
-                        terminal,
-                    )?;
+            let progressed = self.evaluate_sentries(
+                case,
+                &mut run,
+                &if_part_registry,
+                &mut reported_unsatisfied,
+                at,
+                events,
+            )? | self.activate_stage_children(case, &mut run, at, events)?
+                | self.create_repetition_successors(
+                    case, &mut run, at, events, terminal, allocator,
+                )?
+                | self.auto_complete_stages(case, &mut run, at, events, terminal)?
+                | self.auto_complete_case(case, &mut run, at, events)?
+                | self.execute_composition_tasks(
+                    case,
+                    &mut run,
+                    at,
+                    events,
+                    &mut executed,
+                    terminal,
+                )?;
             if !progressed {
                 return Ok(());
             }
@@ -657,25 +685,30 @@ impl CaseEngine {
     /// `exit`. The if-part firing decision goes through the per-apply
     /// restingstate [`GuardRegistry`] (`if_part_registry`, one *fallible*
     /// guard per if-part-bearing sentry named `sentry:<id>`); a FALSE result
-    /// leaves the accumulation intact for re-evaluation on later passes
-    /// (spec-notes §8.2.1 default), while a FEEL evaluation error aborts the
-    /// apply as [`EngineError::Expression`] — never a FALSE gate.
+    /// — including a FEEL null such as a path into case file data that does
+    /// not exist yet — leaves the accumulation intact for re-evaluation on
+    /// later passes (spec-notes §8.2.1 default) and, when the engine records
+    /// unsatisfied sentries, emits one [`CaseEvent::SentryNotSatisfied`] per
+    /// criterion per apply; a genuine evaluation error (non-boolean result,
+    /// parse failure, …) aborts the apply as [`EngineError::Expression`].
     fn evaluate_sentries(
         &self,
         case: &mut CaseInstance,
         run: &mut RunState,
         if_part_registry: &GuardRegistry,
+        reported_unsatisfied: &mut HashSet<(PlanItemDefinitionId, SentryId)>,
         at: DateTime<Utc>,
         events: &mut Vec<CaseEvent>,
     ) -> Result<bool, EngineError> {
         let mut progressed = false;
         loop {
             let mut fired = false;
-            for (sentry_id, sentry) in &self.model.plan_model.sentries {
+            for sentry_id in self.model.plan_model.sentries.keys() {
+                // On-part-less sentries are vacuously accumulated, so their
+                // if-part is evaluated on every pass — including the first
+                // pass of `start` (§8.5: an if-part-only sentry is satisfied
+                // as soon as its if-part is TRUE).
                 if !run.is_satisfied(sentry_id) {
-                    continue;
-                }
-                if sentry.on_parts.is_empty() && !run.case_file_seen() {
                     continue;
                 }
                 let Some(criteria) = self.criteria_index.get(sentry_id) else {
@@ -713,6 +746,18 @@ impl CaseEngine {
                         true
                     };
                     if !fires {
+                        if self.record_unsatisfied_sentries
+                            && reported_unsatisfied
+                                .insert((criterion.owner.clone(), sentry_id.clone()))
+                        {
+                            let unsatisfied = CaseEvent::SentryNotSatisfied {
+                                case_id: case.id.clone(),
+                                sentry: sentry_id.clone(),
+                                plan_item: criterion.owner.clone(),
+                            };
+                            events.push(unsatisfied.clone());
+                            case.record_engine_event(unsatisfied, at)?;
+                        }
                         continue;
                     }
                     run.consume(&criterion.owner, sentry_id);
@@ -751,12 +796,18 @@ impl CaseEngine {
     }
 
     /// Applies the immediate entry decision (Table 8.7: missing entry
-    /// criterion = TRUE; the ManualActivationRule then picks `enable` vs
-    /// `start`, §8.6.2) to the dormant Stage/Task children of every Active
-    /// stage instance — including the root case plan (whose children are
-    /// activated on the first pass of `start`) and repetition successors
+    /// criterion = TRUE) to the dormant, criterion-free children of every
+    /// Active stage instance — including the root case plan (whose children
+    /// are activated on the first pass of `start`) and repetition successors
     /// created during this apply. Deeper stages activate when they
     /// themselves are started.
+    ///
+    /// Stage/Task children go through the ManualActivationRule (`enable` vs
+    /// `start`, §8.6.2). Milestone children have no ManualActivationRule
+    /// (Table 5.51) and no lifecycle between Available and Completed, so a
+    /// milestone without entry criteria `occur`s as soon as its stage is
+    /// Active (Tables 8.7/8.11). EventListeners are left alone: they occur
+    /// only through their user event or timer (§5.4.2).
     fn activate_stage_children(
         &self,
         case: &mut CaseInstance,
@@ -782,14 +833,16 @@ impl CaseEngine {
                 continue;
             };
             for child_definition in &info.children {
-                let unconditional = self
-                    .model
-                    .plan_model
-                    .plan_items
-                    .get(child_definition)
-                    .is_some_and(|definition| definition.entry_criteria.is_empty());
-                if !unconditional
-                    || self.kind_classes.get(child_definition).copied()
+                let Some(definition) = self.model.plan_model.plan_items.get(child_definition)
+                else {
+                    continue;
+                };
+                if !definition.entry_criteria.is_empty() {
+                    continue;
+                }
+                let is_milestone = matches!(definition.kind, PlanItemKind::Milestone(_));
+                if !is_milestone
+                    && self.kind_classes.get(child_definition).copied()
                         != Some(PlanItemKindClass::StageTask)
                 {
                     continue;
@@ -805,7 +858,11 @@ impl CaseEngine {
                     .map(|item| item.id.clone())
                     .collect();
                 for child_id in dormant {
-                    let event = self.entry_decision(case, child_definition)?;
+                    let event = if is_milestone {
+                        PlanItemEvent::Occur
+                    } else {
+                        self.entry_decision(case, child_definition)?
+                    };
                     let emitted = case.dispatch_plan_item_event(&child_id, event, at)?;
                     run.observe_all(&emitted, &self.on_part_index);
                     events.extend(emitted);
@@ -2176,18 +2233,9 @@ mod tests {
         assert_eq!(satisfied_count(case.history(), "sentry_data", "task_t"), 1);
     }
 
-    #[test]
-    fn runtime_if_part_evaluation_error_aborts_the_apply_and_does_not_consume() {
-        // A sentry if-part that cannot be evaluated against the current case
-        // file (data has no `score` yet) is an engine fault, NOT a FALSE
-        // gate: the apply fails with `EngineError::Expression` and the
-        // criterion stays unconsumed (spec-notes §8.2.1 — only a *boolean*
-        // FALSE persists accumulation for re-evaluation; an evaluation error
-        // must not be collapsed into it). The if-part firing decision rides
-        // restingstate's *fallible* guard channel (`sentry.rs`), whose guard
-        // errors are downcast back to the original `ExpressionError` and
-        // wrapped as `EngineError::Expression` — preserving this semantic.
-        let engine = CaseEngine::new(definition(
+    /// The `data.score > 5` on-`data`-Update sentry entering `task_t`.
+    fn score_gated_task(if_part: &str) -> CaseDefinition {
+        definition(
             false,
             vec![
                 root(&["task_t"], false),
@@ -2196,14 +2244,41 @@ mod tests {
             vec![sentry(
                 "sentry_data",
                 vec![on_cfi("data", CaseFileItemTransition::Update)],
-                Some(Expression::parse(ExpressionLanguage::Feel, "data.score > 5").unwrap()),
+                Some(Expression::parse(ExpressionLanguage::Feel, if_part).unwrap()),
             )],
             vec![cfi_item("data")],
-        ))
-        .unwrap();
-        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
-        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+        )
+    }
 
+    fn not_satisfied_count(events: &[CaseEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, CaseEvent::SentryNotSatisfied { .. }))
+            .count()
+    }
+
+    fn update_data(
+        engine: &CaseEngine,
+        case: &mut CaseInstance,
+        value: serde_json::Value,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<CaseEvent>, EngineError> {
+        engine.apply(
+            case,
+            CaseAction::CaseFileUpdate(CaseFileItemId::new("data"), Some(value)),
+            at,
+        )
+    }
+
+    #[test]
+    fn if_part_reading_a_missing_path_is_false_and_fires_once_the_data_arrives() {
+        // Issue #6: an if-part reading a path that does not exist yet
+        // (`data.score` while `data` has no `score`) evaluates to a FEEL
+        // null, which is FALSE — not an engine error. A FALSE if-part keeps
+        // the accumulation (spec-notes §8.2.1), so the same criterion fires
+        // once `score` exists and satisfies the condition.
+        let engine = CaseEngine::new(score_gated_task("data.score > 5")).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
         engine
             .apply(
                 &mut case,
@@ -2214,35 +2289,303 @@ mod tests {
                 t(1),
             )
             .unwrap();
-        let error = engine
-            .apply(
-                &mut case,
-                CaseAction::CaseFileUpdate(
-                    CaseFileItemId::new("data"),
-                    Some(json!({ "note": "y" })),
-                ),
-                t(2),
-            )
-            .unwrap_err();
-        assert!(matches!(error, EngineError::Expression(_)), "{error:?}");
+        let events = update_data(&engine, &mut case, json!({ "note": "y" }), t(2)).unwrap();
+        assert!(!sentry_satisfied(&events, "sentry_data", "task_t"));
         assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
         assert_eq!(satisfied_count(case.history(), "sentry_data", "task_t"), 0);
 
-        // Accumulation survived the failed evaluation: once `score` exists
-        // and satisfies the condition, the same criterion fires — the error
-        // neither consumed the criterion nor wedged it shut.
+        let events = update_data(
+            &engine,
+            &mut case,
+            json!({ "note": "z", "score": 10 }),
+            t(3),
+        )
+        .unwrap();
+        assert!(sentry_satisfied(&events, "sentry_data", "task_t"));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn runtime_if_part_evaluation_error_aborts_the_apply_and_does_not_consume() {
+        // A sentry if-part that evaluates to a non-boolean, non-null value
+        // (`data.note` is a string) is an engine fault, NOT a FALSE gate:
+        // the apply fails with `EngineError::Expression` and the criterion
+        // stays unconsumed. Only a boolean FALSE or a FEEL null (missing
+        // data) reads as FALSE. The if-part firing decision rides
+        // restingstate's *fallible* guard channel (`sentry.rs`), whose guard
+        // errors are downcast back to the original `ExpressionError` and
+        // wrapped as `EngineError::Expression`.
+        let engine = CaseEngine::new(score_gated_task("data.note")).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(
+                    CaseFileItemId::new("data"),
+                    Some(json!({ "note": "x" })),
+                ),
+                t(1),
+            )
+            .unwrap();
+        let error = update_data(&engine, &mut case, json!({ "note": "y" }), t(2)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineError::Expression(ExpressionError::NotBoolean { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+        assert_eq!(satisfied_count(case.history(), "sentry_data", "task_t"), 0);
+
+        // Accumulation survived the failed evaluation: once the if-part
+        // yields TRUE, the same criterion fires — the error neither consumed
+        // the criterion nor wedged it shut.
+        let events = update_data(&engine, &mut case, json!({ "note": true }), t(3)).unwrap();
+        assert!(sentry_satisfied(&events, "sentry_data", "task_t"));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn if_part_only_sentry_on_an_absent_case_file_item_waits_without_failing() {
+        // Issues #5/#6: an on-part-less sentry reading `flags.mode` while
+        // `flags` has never been created neither fails `start` nor any later
+        // apply; it fires once the data makes the if-part TRUE.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_t"], false),
+                task("task_t", &[criterion("crit_t", "sentry_flags")]),
+            ],
+            vec![sentry(
+                "sentry_flags",
+                Vec::new(),
+                Some(Expression::parse(ExpressionLanguage::Feel, "flags.mode = \"go\"").unwrap()),
+            )],
+            vec![cfi_item("flags")],
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(
+                    CaseFileItemId::new("flags"),
+                    Some(json!({ "mode": "wait" })),
+                ),
+                t(1),
+            )
+            .unwrap();
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+
         let events = engine
             .apply(
                 &mut case,
                 CaseAction::CaseFileUpdate(
-                    CaseFileItemId::new("data"),
-                    Some(json!({ "note": "z", "score": 10 })),
+                    CaseFileItemId::new("flags"),
+                    Some(json!({ "mode": "go" })),
                 ),
-                t(3),
+                t(2),
             )
             .unwrap();
+        assert!(sentry_satisfied(&events, "sentry_flags", "task_t"));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn if_part_only_sentry_fires_at_start() {
+        // Issue #5: an on-part-less sentry is satisfied as soon as its
+        // if-part is TRUE (§8.5) — including at case start, before any case
+        // file event has happened.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_t"], false),
+                task("task_t", &[criterion("crit_t", "sentry_now")]),
+            ],
+            vec![sentry(
+                "sentry_now",
+                Vec::new(),
+                Some(Expression::parse(ExpressionLanguage::Feel, "1 < 2").unwrap()),
+            )],
+            Vec::new(),
+        ))
+        .unwrap();
+        let (case, events) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert!(sentry_satisfied(&events, "sentry_now", "task_t"));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+        assert_eq!(satisfied_count(case.history(), "sentry_now", "task_t"), 1);
+    }
+
+    #[test]
+    fn criterion_free_milestone_occurs_when_the_case_starts() {
+        // Issue #4: a missing entry criterion is TRUE (Table 8.7), and a
+        // milestone has no ManualActivationRule, so a criterion-free root
+        // milestone occurs at start — observably, via `occur` on-parts.
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["milestone_m", "task_t"], false),
+                milestone("milestone_m", &[]),
+                task("task_t", &[criterion("crit_t", "sentry_m")]),
+            ],
+            vec![sentry(
+                "sentry_m",
+                vec![on_item("milestone_m", PlanItemTransition::Occur)],
+                None,
+            )],
+            Vec::new(),
+        ))
+        .unwrap();
+        let (case, events) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Completed);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CaseEvent::PlanItemOccurred { definition, .. } if *definition == pid("milestone_m")
+        )));
+        assert!(sentry_satisfied(&events, "sentry_m", "task_t"));
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+    }
+
+    #[test]
+    fn criterion_free_milestone_in_a_nested_stage_occurs_when_the_stage_activates() {
+        let mut stage_s = stage("stage_s", &["milestone_m"], false);
+        stage_s.entry_criteria = vec![criterion("crit_s", "sentry_a")];
+        let engine = CaseEngine::new(definition(
+            false,
+            vec![
+                root(&["task_a", "stage_s"], false),
+                task("task_a", &[]),
+                stage_s,
+                milestone("milestone_m", &[]),
+            ],
+            vec![sentry(
+                "sentry_a",
+                vec![on_item("task_a", PlanItemTransition::Complete)],
+                None,
+            )],
+            Vec::new(),
+        ))
+        .unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Available);
+
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "task_a")),
+            t(1),
+        )
+        .unwrap();
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Complete(id_of(c, "task_a")),
+            t(2),
+        )
+        .unwrap();
+        // The stage's entry criterion enabled it (MAR default TRUE); the
+        // milestone waits until the stage is Active.
+        assert_eq!(state_of(&case, "stage_s"), PlanItemState::Enabled);
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Available);
+
+        act(
+            &engine,
+            &mut case,
+            |c| CaseAction::Start(id_of(c, "stage_s")),
+            t(3),
+        )
+        .unwrap();
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Completed);
+    }
+
+    #[test]
+    fn required_criterion_free_milestone_does_not_block_case_completion() {
+        let engine = CaseEngine::new(definition(
+            true,
+            vec![
+                root(&["milestone_m"], true),
+                with_control(
+                    milestone("milestone_m", &[]),
+                    control_with(None, None, Some(rule_always())),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .unwrap();
+        let (case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        assert_eq!(state_of(&case, "milestone_m"), PlanItemState::Completed);
+        assert_eq!(case.state(), CaseState::Completed);
+    }
+
+    #[test]
+    fn unsatisfied_sentry_evaluations_are_not_recorded_by_default() {
+        let engine = CaseEngine::new(score_gated_task("data.score > 5")).unwrap();
+        let (mut case, _) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("data"), Some(json!({}))),
+                t(1),
+            )
+            .unwrap();
+        let events = update_data(&engine, &mut case, json!({ "score": 1 }), t(2)).unwrap();
+        assert_eq!(not_satisfied_count(&events), 0);
+        let history: Vec<CaseEvent> = case.history().iter().map(|r| r.event.clone()).collect();
+        assert_eq!(not_satisfied_count(&history), 0);
+    }
+
+    #[test]
+    fn opt_in_records_one_unsatisfied_evaluation_per_criterion_per_apply() {
+        // Issue #7: with recording enabled, a FALSE if-part on an armed,
+        // accumulated criterion is recorded as `SentryNotSatisfied` — once
+        // per apply even though the quiescence loop re-evaluates it on every
+        // pass — both in the returned events and in the history. The record
+        // changes no sentry state, including across a reload.
+        let engine = CaseEngine::new(score_gated_task("data.score > 5"))
+            .unwrap()
+            .with_unsatisfied_sentry_recording(true);
+        let (mut case, events) = engine.start(CaseId::new("c1"), t(0)).unwrap();
+        // Not yet accumulated (no `data` update): nothing evaluated.
+        assert_eq!(not_satisfied_count(&events), 0);
+        engine
+            .apply(
+                &mut case,
+                CaseAction::CaseFileCreate(CaseFileItemId::new("data"), Some(json!({}))),
+                t(1),
+            )
+            .unwrap();
+
+        let events = update_data(&engine, &mut case, json!({ "score": 1 }), t(2)).unwrap();
+        assert_eq!(not_satisfied_count(&events), 1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CaseEvent::SentryNotSatisfied { sentry, plan_item, .. }
+                if *sentry == SentryId::new("sentry_data") && *plan_item == pid("task_t")
+        )));
+        // A missing path is FALSE as well, and each apply records again.
+        let events = update_data(&engine, &mut case, json!({}), t(3)).unwrap();
+        assert_eq!(not_satisfied_count(&events), 1);
+
+        // History == returned events: both records are in the log.
+        let history: Vec<CaseEvent> = case.history().iter().map(|r| r.event.clone()).collect();
+        assert_eq!(not_satisfied_count(&history), 2);
+        assert_eq!(state_of(&case, "task_t"), PlanItemState::Available);
+
+        // Reload from the serialized snapshot; the criterion is still armed.
+        let mut case: CaseInstance =
+            serde_json::from_str(&serde_json::to_string(&case).unwrap()).unwrap();
+        let events = update_data(&engine, &mut case, json!({ "score": 10 }), t(4)).unwrap();
+        assert_eq!(not_satisfied_count(&events), 0);
         assert!(sentry_satisfied(&events, "sentry_data", "task_t"));
         assert_eq!(state_of(&case, "task_t"), PlanItemState::Enabled);
+
+        // Consumed: no further evaluations are recorded.
+        let events = update_data(&engine, &mut case, json!({ "score": 0 }), t(5)).unwrap();
+        assert_eq!(not_satisfied_count(&events), 0);
     }
 
     #[test]

@@ -97,6 +97,11 @@ the ENGINE evaluates them against the case-file FEEL scope.
   `start`** (auto-activate to `Active`). One decision point shared by the
   sentry-firing and stage-activation phases. Milestones/listeners ignore MAR
   (`occur` regardless). Defaults: absent rule = TRUE (Table 5.51).
+- **Criterion-free milestones** (Table 8.7 missing entry criterion = TRUE,
+  Table 8.11 `occur`): a milestone without entry criteria `occur`s as soon as
+  its parent stage instance is `Active` — root milestones on the first pass
+  of `start`, nested ones when their stage starts. Event listeners never get
+  this treatment (criterion-free by spec; they occur via user event/timer).
 - **RequiredRule** (§8.6.3, Table 8.12): an instance whose RequiredRule
   evaluates TRUE must be settled (`Disabled`/`Completed`/`Terminated`/
   `Failed`) before its stage completes; stage `auto_complete = true` also
@@ -226,7 +231,8 @@ accepts injected fires:
   plan items or exit criteria (e.g. the fixture's `verification_timeout`
   exiting `verify_identity`). `CaseAction::UserEvent` is conversely
   restricted to **User** event listeners (`UserEventOnNonUserListener`);
-  milestones fire only through their entry criteria.
+  milestones fire only through their entry criteria (or, criterion-free, on
+  stage activation).
 
 ## Task composition (M2d, §5.4.10.5–7, Table 8.8 — blocking Process/Case/Decision tasks)
 
@@ -504,7 +510,8 @@ legality-and-target decision to a fresh `xstate_core::Interpreter` via
   a missing guard defaults TRUE) with no error channel, and routing a CMMN if-part
   through it would collapse a FEEL evaluation error into a FALSE gate (spec-notes
   §8.2.1 documents only a boolean FALSE as "persist accumulation and re-evaluate
-  later" — an error is not a FALSE). Restingstate b902a0a therefore added
+  later" — an error is not a FALSE; a FEEL *null*, by contrast, is FALSE — see
+  below). Restingstate b902a0a therefore added
   **fallible** guards: `GuardRegistry::evaluate_fallible` runs
   `(context, event) -> Result<bool, GuardError>` predicates, a missing name is
   `Ok(true)`, and a `GuardError { guard_name, source }` carries the boxed error.
@@ -516,8 +523,14 @@ legality-and-target decision to a fresh `xstate_core::Interpreter` via
   builds a registry with one fallible guard per if-part-bearing sentry, named
   `sentry:<id>`; each guard closure captures the immutable parsed `Expression`
   (the case file reaches it via the per-call `context` argument) and evaluates it
-  against a FEEL scope converted from the case-file context JSON
-  (`crate::scope::case_file_scope_json`). A guard `Err` is mapped by
+  with `Expression::evaluate_condition` against a FEEL scope converted from the
+  case-file context JSON (`crate::scope::case_file_scope_json`). A FEEL null
+  result — typically a path into case file data that does not exist yet, which
+  dsntk reports as a traced null — is **FALSE** (FEEL's "non-true is false"
+  reading of conditions), so `flags.mode = "x"` before `flags` has a `mode`
+  waits instead of failing the apply. Non-boolean non-null results, runtime
+  parse failures, unsupported languages and scope-conversion failures stay
+  errors. A guard `Err` is mapped by
   `crate::sentry::map_guard_error`: the `GuardError` source is downcast back to
   the original `ExpressionError` and wrapped as `EngineError::Expression`,
   aborting the apply unconsumed (regression-pinned in
@@ -563,7 +576,12 @@ core transitions, then run a quiescence loop (safety cap 10,000 passes →
   records that event through `CaseInstance::record_engine_event`, the core's
   sanctioned appender for engine-derived events (the `history` field is
   private), which validates the event's case id and keeps sequences
-  contiguous. `DiscretionaryItemPlanned` audit events (planning, §8.7) go
+  contiguous. With `CaseEngine::with_unsatisfied_sentry_recording(true)`
+  (opt-in, default off) an armed, accumulated, unconsumed criterion whose
+  if-part evaluates FALSE is recorded as `CaseEvent::SentryNotSatisfied` the
+  same way — at most once per criterion per apply, since FALSE criteria
+  re-evaluate on every quiescence pass; `RunState` ignores it, so it is a
+  pure audit record. `DiscretionaryItemPlanned` audit events (planning, §8.7) go
   through the same method.
 - **Arming is checked at evaluation time**: entry criteria fire only while
   the owner is `Available`, exit criteria while it is `Active` (§8.5; the
@@ -572,6 +590,8 @@ core transitions, then run a quiescence loop (safety cap 10,000 passes →
 - **§8.2 defaults implemented** (spec-notes): (1) a FALSE if-part does *not*
    reset accumulation — fully accumulated, unconsumed, armed criteria
    re-evaluate every pass, so later case-file data can fire them (§8.2.1);
+   on-part-less sentries are vacuously accumulated, so their if-part is
+   evaluated on every pass too, including the first pass of `start`;
    (2) no buffering while disarmed at the criterion level (§8.2.2,
    spec-literal), modulo the global accumulation above; (3) MAR default TRUE
    — entry-criterion fires dispatch `enable`/`start` per the rule

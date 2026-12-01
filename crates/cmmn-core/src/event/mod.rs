@@ -193,6 +193,19 @@ pub enum CaseEvent {
         /// The plan item definition owning the criterion that armed the sentry.
         plan_item: PlanItemDefinitionId,
     },
+    /// An armed, fully accumulated, unconsumed criterion's sentry if-part
+    /// evaluated FALSE (opt-in audit record, emitted by the engine only when
+    /// built with unsatisfied-sentry recording; at most once per criterion
+    /// per apply). It changes no state: the criterion stays armed and is
+    /// re-evaluated later (§8.2.1).
+    SentryNotSatisfied {
+        /// The case instance.
+        case_id: CaseId,
+        /// The sentry whose if-part evaluated FALSE.
+        sentry: SentryId,
+        /// The plan item definition owning the evaluated criterion.
+        plan_item: PlanItemDefinitionId,
+    },
     /// A discretionary item was planned into a stage instance and its
     /// definition was instantiated (emitted by the engine; §8.7). The
     /// instance creation itself is recorded as
@@ -238,6 +251,7 @@ impl CaseEvent {
             | CaseEvent::PlanItemReactivated { case_id, .. }
             | CaseEvent::PlanItemCreated { case_id, .. }
             | CaseEvent::SentrySatisfied { case_id, .. }
+            | CaseEvent::SentryNotSatisfied { case_id, .. }
             | CaseEvent::DiscretionaryItemPlanned { case_id, .. } => case_id,
         }
     }
@@ -392,6 +406,11 @@ mod tests {
                 sentry: SentryId::new("sentry_1"),
                 plan_item: definition.clone(),
             },
+            CaseEvent::SentryNotSatisfied {
+                case_id: case_id.clone(),
+                sentry: SentryId::new("sentry_1"),
+                plan_item: definition.clone(),
+            },
             CaseEvent::DiscretionaryItemPlanned {
                 case_id: case_id.clone(),
                 item: crate::ids::DiscretionaryItemId::new("discretionary_1"),
@@ -400,7 +419,7 @@ mod tests {
                 parent: item,
             },
         ];
-        assert_eq!(events.len(), 24);
+        assert_eq!(events.len(), 25);
         for event in events {
             assert_eq!(event.case_id(), &case_id);
         }
