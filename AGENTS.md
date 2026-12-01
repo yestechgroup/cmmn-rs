@@ -11,10 +11,11 @@ cargo test -p cmmn-engine --test replay_invariant   # determinism + reload-equiv
 cargo test -p cmmn-engine --test trust_onboarding_e2e   # the E2E scenario only
 cargo test -p cmmn-engine --test loan_approval_e2e     # the M2d composition E2E (mock executor)
 cargo clippy --workspace --lib -- -D warnings && cargo clippy --workspace --all-targets && cargo fmt --check
+cargo check --target wasm32-unknown-unknown -p cmmn-core -p cmmn-json -p cmmn-engine   # the engine runs as wasm (Cloudflare Workflows)
 ```
 
 CI (`cargo test --workspace`, `cargo test -p cmmn-engine --features sqlite`,
-`cargo clippy --workspace --lib -- -D warnings`, fmt) matches
+`cargo clippy --workspace --lib -- -D warnings`, fmt, the wasm32 check) matches
 `.github/workflows/ci.yml`; the toolchain is pinned in `rust-toolchain.toml`.
 
 Run fmt last or alongside tests; `cargo fmt` differs from agent-written formatting.

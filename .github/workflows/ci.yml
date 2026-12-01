@@ -20,6 +20,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Check formatting
         run: cargo fmt --check
@@ -41,3 +42,9 @@ jobs:
 
       - name: Test with the sqlite feature
         run: cargo test -p cmmn-engine --features sqlite
+
+      # The engine runs as wasm inside Cloudflare Workflows (codegraph #930),
+      # so every crate must build for wasm32-unknown-unknown. The sqlite
+      # feature is native-only (bundled C) and stays out of this check.
+      - name: Check wasm32-unknown-unknown
+        run: cargo check --target wasm32-unknown-unknown -p cmmn-core -p cmmn-json -p cmmn-engine
