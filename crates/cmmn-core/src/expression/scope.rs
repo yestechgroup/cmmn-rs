@@ -115,7 +115,7 @@ pub fn feel_value_to_json(value: &Value) -> Result<serde_json::Value, ScopeError
         Value::Context(context) => {
             let mut map = serde_json::Map::new();
             for (name, entry) in context.get_entries() {
-                map.insert(name.as_str().to_owned(), feel_value_to_json(entry)?);
+                map.insert(String::from(name), feel_value_to_json(entry)?);
             }
             serde_json::Value::Object(map)
         }
