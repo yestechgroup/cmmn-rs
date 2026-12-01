@@ -29,7 +29,6 @@ pub(crate) type OnPartIndex = std::collections::HashMap<OnPartKey, Vec<(SentryId
 pub(crate) struct RunState {
     accumulated: IndexMap<SentryId, Vec<bool>>,
     consumed: HashSet<(PlanItemDefinitionId, SentryId)>,
-    case_file_seen: bool,
 }
 
 impl RunState {
@@ -42,7 +41,6 @@ impl RunState {
         Self {
             accumulated,
             consumed: HashSet::new(),
-            case_file_seen: false,
         }
     }
 
@@ -67,7 +65,6 @@ impl RunState {
                 transition,
                 ..
             } => {
-                self.case_file_seen = true;
                 let key = OnPartKey::CaseFileItem(definition.clone(), *transition);
                 if let Some(hits) = index.get(&key) {
                     for (sentry_id, position) in hits {
@@ -80,6 +77,8 @@ impl RunState {
             } => {
                 self.consumed.insert((plan_item.clone(), sentry.clone()));
             }
+            // `SentryNotSatisfied` (opt-in audit) and the other engine/case
+            // events carry no on-part observable and change no consumption.
             other => {
                 if let Some((definition, transitions)) = observed_transitions(other) {
                     for transition in transitions {
@@ -108,12 +107,6 @@ impl RunState {
         self.accumulated
             .get(sentry_id)
             .is_some_and(|parts| parts.iter().all(|&part| part))
-    }
-
-    /// Whether a case file transition has ever been observed; on-part-less
-    /// sentries evaluate their if-part only afterwards (§8.5).
-    pub(crate) fn case_file_seen(&self) -> bool {
-        self.case_file_seen
     }
 
     /// Whether the criterion (owner, sentry) already fired (one-shot).

@@ -182,6 +182,28 @@ impl Expression {
         }
     }
 
+    /// Evaluates this expression as a **condition** (a sentry if-part):
+    /// like [`Expression::evaluate_bool`], except that a FEEL null — untraced,
+    /// or traced (an [`ExpressionError::Evaluation`], e.g. a path into data
+    /// that does not exist yet such as `flags.mode` before `flags` has a
+    /// `mode`) — is FALSE, following FEEL's "non-true is false" reading of
+    /// conditions.
+    ///
+    /// A non-boolean, non-null result is still
+    /// [`ExpressionError::NotBoolean`], and every other error (parse,
+    /// unsupported language) propagates.
+    pub fn evaluate_condition(&self, scope: &FeelScope) -> Result<bool, ExpressionError> {
+        match self.evaluate(scope) {
+            Ok(Value::Boolean(flag)) => Ok(flag),
+            Ok(Value::Null(_)) | Err(ExpressionError::Evaluation { .. }) => Ok(false),
+            Ok(other) => Err(ExpressionError::NotBoolean {
+                expression: self.source.clone(),
+                result: other.to_string(),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Evaluates this expression against `scope` and converts the result
     /// into a JSON value (the inverse of `feel_scope_from_json`).
     ///
@@ -340,6 +362,38 @@ mod tests {
         let expr = Expression::parse(ExpressionLanguage::Feel, "trustees").unwrap();
         let err = expr.evaluate_bool(&scope).unwrap_err();
         assert!(matches!(err, ExpressionError::NotBoolean { .. }));
+    }
+
+    #[test]
+    fn evaluate_condition_reads_null_as_false() {
+        let scope = feel_scope_from_json(&json!({ "flags": {}, "data": { "note": "y" } })).unwrap();
+        for source in [
+            "flags.mode = \"x\"",
+            "data.score > 5",
+            "missing_entry",
+            "null",
+        ] {
+            let expr = Expression::parse(ExpressionLanguage::Feel, source).unwrap();
+            assert!(!expr.evaluate_condition(&scope).unwrap(), "{source}");
+        }
+        let truthy = Expression::parse(ExpressionLanguage::Feel, "data.note = \"y\"").unwrap();
+        assert!(truthy.evaluate_condition(&scope).unwrap());
+        // A non-boolean, non-null result is still an error.
+        let text = Expression::parse(ExpressionLanguage::Feel, "data.note").unwrap();
+        assert!(matches!(
+            text.evaluate_condition(&scope).unwrap_err(),
+            ExpressionError::NotBoolean { .. }
+        ));
+        // An unsupported language is still an error.
+        let other = Expression {
+            language: ExpressionLanguage::Unsupported("xpath".to_owned()),
+            source: "true()".to_owned(),
+            ast: None,
+        };
+        assert!(matches!(
+            other.evaluate_condition(&scope).unwrap_err(),
+            ExpressionError::UnsupportedLanguage { .. }
+        ));
     }
 
     #[test]

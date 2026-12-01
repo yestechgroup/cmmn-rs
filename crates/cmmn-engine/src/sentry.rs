@@ -1,21 +1,28 @@
 //! Sentry if-part firing decisions through a restingstate `GuardRegistry`.
 //!
 //! The engine decides a satisfied, armed, unconsumed criterion's firing by
-//! evaluating its sentry's if-part against the case file. That decision now
-//! rides restingstate's **fallible** guard channel ([`GuardRegistry::evaluate_fallible`],
-//! added by restingstate b902a0a) instead of a direct
-//! [`crate::scope::evaluate_expression`] call: one fallible guard per
-//! if-part-bearing sentry, named `sentry:<id>`, holds the parsed
-//! [`Expression`] and evaluates it against the case-file JSON context handed
-//! to it on every call.
+//! evaluating its sentry's if-part against the case file. That decision
+//! rides restingstate's **fallible** guard channel ([`GuardRegistry::evaluate_fallible`])
+//! instead of a direct [`crate::scope::evaluate_expression`] call: one
+//! fallible guard per if-part-bearing sentry, named `sentry:<id>`, holds the
+//! parsed [`Expression`] and evaluates it against the case-file JSON context
+//! handed to it on every call.
 //!
-//! The guard model is fallible precisely so a FEEL evaluation error stays an
-//! error: it surfaces as a [`GuardError`] whose source is downcast back to
-//! the original [`ExpressionError`] and wrapped as
-//! [`EngineError::Expression`] — aborting the apply unconsumed — never
-//! collapsed into a FALSE gate (a boolean FALSE persists accumulation for
-//! re-evaluation, §8.2.1). Accumulation and one-shot consumption stay in
-//! [`crate::run_state::RunState`]; only the condition-evaluation seam changes.
+//! **Null is FALSE.** An if-part whose FEEL result is null — typically a
+//! path into case file data that does not exist yet (`flags.mode` before
+//! `flags` holds a `mode`) — evaluates FALSE ([`Expression::evaluate_condition`]), following
+//! FEEL's "non-true is false" reading of conditions. A FALSE if-part
+//! persists accumulation for re-evaluation (§8.2.1), so the criterion can
+//! still fire once the data arrives.
+//!
+//! The guard model is fallible so that a *genuine* evaluation failure — a
+//! non-boolean, non-null result, a runtime parse failure, an unsupported
+//! language, or a case-file → FEEL conversion failure — stays an error: it
+//! surfaces as a [`GuardError`] whose source is downcast back to the
+//! original [`ExpressionError`] and wrapped as [`EngineError::Expression`],
+//! aborting the apply unconsumed. Accumulation and one-shot consumption stay
+//! in [`crate::run_state::RunState`]; only the condition-evaluation seam
+//! lives here.
 
 use cmmn_core::expression::{Expression, ExpressionError, feel_scope_from_json};
 use cmmn_core::ids::SentryId;
@@ -34,12 +41,14 @@ pub(crate) fn if_part_guard_name(sentry_id: &SentryId) -> String {
 /// A fallible guard named `sentry:<id>` evaluating `expression` (a sentry
 /// if-part) against the case-file JSON restingstate passes as its `context`.
 ///
-/// A FEEL evaluation error — and a case-file→FEEL-scope conversion error —
-/// is boxed and returned as `Err`, so the registry propagates it as a
-/// [`GuardError`] that [`map_guard_error`] recovers into an
-/// [`EngineError::Expression`]: an if-part error must abort the apply, never
-/// read as FALSE. The guard closure captures only the immutable `Expression`;
-/// the case file reaches it via the per-call `context` argument.
+/// The truth value follows [`Expression::evaluate_condition`] (FEEL null →
+/// FALSE). A genuine
+/// evaluation error — and a case-file→FEEL-scope conversion error — is boxed
+/// and returned as `Err`, so the registry propagates it as a [`GuardError`]
+/// that [`map_guard_error`] recovers into an [`EngineError::Expression`]: such
+/// an error aborts the apply, never reads as FALSE. The guard closure
+/// captures only the immutable `Expression`; the case file reaches it via
+/// the per-call `context` argument.
 pub(crate) fn if_part_guard(sentry_id: &SentryId, expression: &Expression) -> GuardImpl {
     let expression = expression.clone();
     let name = if_part_guard_name(sentry_id);
@@ -50,7 +59,7 @@ pub(crate) fn if_part_guard(sentry_id: &SentryId, expression: &Expression) -> Gu
             }) as Box<dyn std::error::Error + Send + Sync>
         })?;
         expression
-            .evaluate_bool(&scope)
+            .evaluate_condition(&scope)
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     })
 }
@@ -142,9 +151,30 @@ mod tests {
     }
 
     #[test]
+    fn if_part_guard_reads_a_missing_path_as_false() {
+        let mut registry = GuardRegistry::new();
+        let sentry = SentryId::new("s");
+        registry.register(if_part_guard(&sentry, &parse("flags.mode = \"x\"")));
+        // `flags` exists (uncreated case file items surface as empty
+        // objects) but has no `mode` yet: FEEL null → FALSE, not an error.
+        let ctx = json!({ "flags": {} });
+        assert!(
+            !registry
+                .evaluate_fallible(&if_part_guard_name(&sentry), &ctx, &Value::Null)
+                .unwrap()
+        );
+        let ctx = json!({ "flags": { "mode": "x" } });
+        assert!(
+            registry
+                .evaluate_fallible(&if_part_guard_name(&sentry), &ctx, &Value::Null)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn if_part_guard_error_propagates_not_false() {
         let mut registry = GuardRegistry::new();
-        let expression = parse("data.score > 5");
+        let expression = parse("data.note");
         let sentry = SentryId::new("s");
         registry.register(if_part_guard(&sentry, &expression));
         let ctx = json!({ "data": { "note": "y" } });
@@ -154,10 +184,10 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.guard_name, "sentry:s");
 
-        // The downcast recovers exactly the error the engine's direct path
-        // (`evaluate_expression`) would produce for the same data.
+        // The downcast recovers exactly the error a direct condition
+        // evaluation produces for the same data.
         let scope = feel_scope_from_json(&ctx).unwrap();
-        let direct = expression.evaluate_bool(&scope).unwrap_err();
+        let direct = expression.evaluate_condition(&scope).unwrap_err();
         let recovered = error.source.downcast_ref::<ExpressionError>().unwrap();
         assert_eq!(recovered, &direct);
     }
@@ -165,16 +195,16 @@ mod tests {
     #[test]
     fn map_guard_error_preserves_the_expression_error() {
         let mut registry = GuardRegistry::new();
-        let expression = parse("data.score > 5");
+        let expression = parse("data.note");
         let sentry = SentryId::new("s");
         registry.register(if_part_guard(&sentry, &expression));
         let ctx = json!({ "data": { "note": "y" } });
 
         let direct = {
             let scope = feel_scope_from_json(&ctx).unwrap();
-            expression.evaluate_bool(&scope).unwrap_err()
+            expression.evaluate_condition(&scope).unwrap_err()
         };
-        assert!(matches!(direct, ExpressionError::Evaluation { .. }));
+        assert!(matches!(direct, ExpressionError::NotBoolean { .. }));
 
         let guard_error = registry
             .evaluate_fallible(&if_part_guard_name(&sentry), &ctx, &Value::Null)

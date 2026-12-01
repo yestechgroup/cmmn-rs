@@ -242,7 +242,10 @@ transition semantics.
   OnPart occurs (spec phrasing: satisfaction requires all OnParts occurred AND IfPart TRUE;
   the only well-defined evaluation point is the final OnPart occurrence). The exact
   behavior when the IfPart then evaluates FALSE (reset vs. re-check on later CFI events)
-  is **UNVERIFIED** — spec is silent; see §8 below.
+  is **UNVERIFIED** — spec is silent; see §8 below. *Engine choice:* OnPart-less sentries
+  evaluate their IfPart on every quiescence pass (a superset of "every CaseFileItem
+  event" that also covers case start); an IfPart whose FEEL result is null (e.g. a path
+  into case file data that does not exist yet) counts as FALSE.
 - **Arming windows** (§8.5): entry-criterion sentries are "ready for evaluation" only while
   the owning item is `Available`; exit-criterion sentries only while the CasePlanModel /
   Stage / Task is `Active`. A single event may satisfy multiple sentries.
@@ -400,7 +403,9 @@ Additional engine-design notes from the verified text:
   absorbing behavior of terminal/semi-terminal child states and the "return to
   pre-suspend state" rule (note 2).
 - Missing entry criterion = TRUE (Table 8.7): a plan item with no entry criteria in an
-  Active stage must fire its entry decision immediately at `create`.
+  Active stage must fire its entry decision immediately at `create`. For a Milestone the
+  entry decision is `occur` (no ManualActivationRule, Table 5.51); EventListeners have
+  no entry criteria by definition and occur only via their event.
 - Default rules (Table 5.51): ManualActivationRule default **TRUE** (spec-literal: without
   a rule the item goes to `Enabled` and waits for a human; note engine divergence in §8),
   RequiredRule default FALSE, RepetitionRule default FALSE.
