@@ -19,9 +19,16 @@ indexmap = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-dsntk-feel = "0.3"
-dsntk-feel-parser = "0.3"
-dsntk-feel-evaluator = "0.3"
+# DecisionToolkit FEEL, from the yestechgroup fork, pinned by rev. Crates.io
+# `dsntk 0.3.0` does not build for `wasm32-unknown-unknown` (Intel's C decimal
+# library behind `FeelNumber`, 64-bit-only conversions, `reqwest::blocking`).
+# The fork selects a pure-Rust decimal128 backend on wasm32 and keeps the Intel
+# library on native targets (yestechgroup/dsntk-rs#16). Pinning the same rev the
+# downstream consumers (phero-backend-dmn, codegraph) pin keeps ONE dsntk in
+# their dependency graphs.
+dsntk-feel = { git = "https://github.com/yestechgroup/dsntk-rs.git", rev = "a7352b92aa3002f60d0feffe68d5814998c23b54" }
+dsntk-feel-parser = { git = "https://github.com/yestechgroup/dsntk-rs.git", rev = "a7352b92aa3002f60d0feffe68d5814998c23b54" }
+dsntk-feel-evaluator = { git = "https://github.com/yestechgroup/dsntk-rs.git", rev = "a7352b92aa3002f60d0feffe68d5814998c23b54" }
 rusqlite = { version = "0.40", features = ["bundled"] }
 
 # restingstate statechart kernel, pinned by rev so the crates stay consumable

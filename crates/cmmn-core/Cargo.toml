@@ -19,5 +19,14 @@ dsntk-feel-evaluator = { workspace = true }
 xstate-core = { workspace = true }
 xstate-ir = { workspace = true }
 
+# `wasm32-unknown-unknown` has no OS randomness, so `uuid` refuses to build
+# there without a named source. `js` draws from the host's
+# `crypto.getRandomValues` (browsers, Node, Cloudflare Workers) through
+# js-sys, with no getrandom cfg flag. Only `UuidAllocator` / `new_uuid` use
+# it; deterministic hosts (e.g. a replaying Workflow) inject a
+# `SequentialAllocator` instead.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [lints]
 workspace = true
