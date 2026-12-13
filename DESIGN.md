@@ -475,7 +475,7 @@ Wave 1 moved plan item lifecycle decisions onto the restingstate kernel. The
 Stage/Task machine (CMMN 1.1 Table 8.8) and the EventListener/Milestone machine
 (Table 8.11) are flat atomic statecharts (`crates/cmmn-core/src/state_machine.rs`,
 built once in `OnceLock`s); `PlanItemInstance::transition` delegates each
-legality-and-target decision to a fresh `xstate_core::Interpreter` via
+legality-and-target decision to a fresh `restingstate_core::Interpreter` via
 `send_with_registry`, passing empty `GuardRegistry`/`ActionRegistry` values.
 
 - The lifecycle machines are **condition-free by construction** (Wave 1: no

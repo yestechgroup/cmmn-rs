@@ -27,7 +27,7 @@
 use cmmn_core::expression::{Expression, ExpressionError, feel_scope_from_json};
 use cmmn_core::ids::SentryId;
 use indexmap::IndexMap;
-use xstate_core::guards::{GuardError, GuardImpl, GuardRegistry};
+use restingstate_core::guards::{GuardError, GuardImpl, GuardRegistry};
 
 use crate::error::EngineError;
 

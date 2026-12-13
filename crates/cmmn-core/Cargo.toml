@@ -16,7 +16,7 @@ uuid = { workspace = true }
 dsntk-feel = { workspace = true }
 dsntk-feel-parser = { workspace = true }
 dsntk-feel-evaluator = { workspace = true }
-xstate-core = { workspace = true }
+restingstate-core = { workspace = true }
 xstate-ir = { workspace = true }
 
 # `wasm32-unknown-unknown` has no OS randomness, so `uuid` refuses to build
