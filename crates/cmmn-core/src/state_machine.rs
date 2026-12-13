@@ -3,7 +3,7 @@
 //! The hand-rolled transition tables used to live next to the runtime states;
 //! they are now expressed as flat [`Machine`]s — Stage/Task per CMMN 1.1
 //! Table 8.8, EventListener/Milestone per Table 8.11 (see `docs/spec-notes.md`)
-//! — and decided by `xstate_core::Interpreter::send_with_registry` (the
+//! — and decided by `restingstate_core::Interpreter::send_with_registry` (the
 //! registries stay empty: the machines carry no guards or actions, so a
 //! missing guard defaults TRUE). [`PlanItemState`]
 //! remains the canonical typed projection the engine matches on; the
@@ -20,8 +20,8 @@
 
 use std::sync::OnceLock;
 
+use restingstate_core::StateValue;
 use serde::Deserialize as _;
-use xstate_core::StateValue;
 use xstate_ir::{ContextSchema, Machine, StateNode, StateType, Transition};
 
 use crate::runtime::{PlanItemEvent, PlanItemKindClass, PlanItemState};
@@ -213,7 +213,7 @@ static MILESTONE_LISTENER_MACHINE: OnceLock<Machine> = OnceLock::new();
 /// The Stage/Task lifecycle machine (Table 8.8), built once.
 ///
 /// Returns a reference to the cached machine; `PlanItemInstance::transition`
-/// clones it into a fresh [`xstate_core::Interpreter`] per call (the
+/// clones it into a fresh [`restingstate_core::Interpreter`] per call (the
 /// interpreter keeps interior-mutable per-instance bookkeeping behind
 /// `RefCell`s, so it is not `Sync` and not cloneable — a fresh one per call
 /// keeps each transition pure, and the machine itself is tiny).
@@ -301,7 +301,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xstate_core::Interpreter;
+    use restingstate_core::Interpreter;
 
     /// Every machine target/initial names one of the canonical states and the
     /// machines pass the restingstate structural validation.

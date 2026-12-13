@@ -1,8 +1,8 @@
 //! A runtime instance of a plan item, with its guarded state machine.
 
 use chrono::{DateTime, Utc};
-use xstate_core::interpreter::PersistError;
-use xstate_core::{ActionRegistry, GuardRegistry, Interpreter, MockClock, StateValue};
+use restingstate_core::interpreter::PersistError;
+use restingstate_core::{ActionRegistry, GuardRegistry, Interpreter, MockClock, StateValue};
 
 use crate::definition::PlanItemTransition;
 use crate::ids::{PlanItemDefinitionId, PlanItemInstanceId};
@@ -116,7 +116,7 @@ impl PlanItemInstance {
 
     /// Produces a restingstate *persisted snapshot* of this instance's machine
     /// state: the versioned envelope `{value, context, history, entry_times,
-    /// version}` that [`xstate_core::Interpreter::persisted_snapshot`] emits
+    /// version}` that [`restingstate_core::Interpreter::persisted_snapshot`] emits
     /// for an interpreter of the instance's lifecycle machine sitting at the
     /// current [`StateValue`].
     ///
@@ -148,7 +148,7 @@ impl PlanItemInstance {
     /// snapshot*, validating `snapshot` against the instance's lifecycle
     /// machine.
     ///
-    /// Delegates to [`xstate_core::Interpreter::restore_persisted`] over a
+    /// Delegates to [`restingstate_core::Interpreter::restore_persisted`] over a
     /// fresh interpreter of the class machine, which rejects an unsupported
     /// snapshot `version` ([`PersistError::UnsupportedVersion`]), a missing
     /// `value` ([`PersistError::MissingValue`]), a `value` that is not a state

@@ -31,7 +31,7 @@ use cmmn_core::runtime::{
     PlanItemState, TransitionError,
 };
 use indexmap::IndexMap;
-use xstate_core::guards::GuardRegistry;
+use restingstate_core::guards::GuardRegistry;
 
 use crate::action::CaseAction;
 use crate::error::{EngineError, PlanningError, TaskMappingError, TimerError};
